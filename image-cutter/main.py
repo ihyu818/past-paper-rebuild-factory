@@ -1,0 +1,322 @@
+import io
+import os
+import re
+import time
+import json
+from datetime import datetime, timezone, timedelta
+from typing import List, Optional
+
+import fitz  # PyMuPDF
+from PIL import Image
+from pydantic import BaseModel, Field
+from google import genai
+from google.genai import types
+from google.oauth2.credentials import Credentials
+from google.auth.transport.requests import Request
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaIoBaseDownload, MediaIoBaseUpload
+
+# ===== 環境變數 =====
+GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
+GOOGLE_CLIENT_ID = os.environ["GOOGLE_CLIENT_ID"]
+GOOGLE_CLIENT_SECRET = os.environ["GOOGLE_CLIENT_SECRET"]
+GOOGLE_REFRESH_TOKEN = os.environ["GOOGLE_REFRESH_TOKEN"]
+SPREADSHEET_ID = os.environ["SPREADSHEET_ID"]
+FOLDER_ID_INPUT = os.environ["FOLDER_ID_INPUT"]
+FOLDER_ID_OUTPUT = os.environ["FOLDER_ID_OUTPUT"]
+FOLDER_ID_PROCESSED = os.environ["FOLDER_ID_PROCESSED"]
+FOLDER_ID_MANUAL = os.environ["FOLDER_ID_MANUAL"]
+
+GITHUB_RUN_URL = ""
+if os.environ.get("GITHUB_SERVER_URL") and os.environ.get("GITHUB_REPOSITORY") and os.environ.get("GITHUB_RUN_ID"):
+    GITHUB_RUN_URL = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+
+TW_TZ = timezone(timedelta(hours=8))
+GEMINI_MODEL = "gemini-2.5-flash"
+PADDING_RATIO = 0.02  # 裁切四邊外擴 2%，避免切到頂點字母或座標軸箭頭
+
+
+# ===== Gemini Structured Output Schema =====
+class FigureItem(BaseModel):
+    section: str = Field(description="大題名稱簡稱，例如：單選、多選、選填、填充、計算、混合。若無法判斷請填「未分類」")
+    question_num: str = Field(description="題號數字，例如：1、2、12。若為大題共用題組圖可填題組範圍如 1-3")
+    sub_question: Optional[str] = Field(default="", description="小題編號，例如 1、2 或 a、b；若無小題請留空字串")
+    box_2d: List[int] = Field(description="圖片邊界框座標 [ymin, xmin, ymax, xmax]，範圍 0 到 1000")
+
+
+class PageAnalysis(BaseModel):
+    last_section: str = Field(description="本頁最後出現的大題名稱簡稱（供下一頁延續上下文）")
+    figures: List[FigureItem] = Field(default_factory=list, description="本頁偵測到的所有題目附圖清單")
+
+
+def now_str() -> str:
+    return datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def get_google_services():
+    creds = Credentials(
+        token=None,
+        refresh_token=GOOGLE_REFRESH_TOKEN,
+        token_uri="https://oauth2.googleapis.com/token",
+        client_id=GOOGLE_CLIENT_ID,
+        client_secret=GOOGLE_CLIENT_SECRET,
+        scopes=[
+            "https://www.googleapis.com/auth/drive",
+            "https://www.googleapis.com/auth/spreadsheets",
+        ],
+    )
+    creds.refresh(Request())
+    drive = build("drive", "v3", credentials=creds)
+    sheets = build("sheets", "v4", credentials=creds)
+    return drive, sheets
+
+
+def sanitize_name(text: str) -> str:
+    return re.sub(r'[\\/:*?"<>|\s]+', "", str(text or "")).strip()
+
+
+def format_qnum(qnum: str) -> str:
+    clean = sanitize_name(qnum)
+    return clean.zfill(2) if clean.isdigit() else (clean or "00")
+
+
+def download_file(drive, file_id: str) -> bytes:
+    request = drive.files().get_media(fileId=file_id)
+    buf = io.BytesIO()
+    downloader = MediaIoBaseDownload(buf, request)
+    done = False
+    while not done:
+        _, done = downloader.next_chunk()
+    return buf.getvalue()
+
+
+def create_drive_folder(drive, name: str, parent_id: str):
+    metadata = {
+        "name": name,
+        "mimeType": "application/vnd.google-apps.folder",
+        "parents": [parent_id],
+    }
+    folder = drive.files().create(body=metadata, fields="id, webViewLink").execute()
+    return folder["id"], folder.get("webViewLink", "")
+
+
+def upload_png(drive, img: Image.Image, filename: str, parent_id: str) -> str:
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    buf.seek(0)
+    media = MediaIoBaseUpload(buf, mimetype="image/png", resumable=True)
+    metadata = {"name": filename, "parents": [parent_id]}
+    uploaded = drive.files().create(body=metadata, media_body=media, fields="id, webViewLink").execute()
+    return uploaded.get("webViewLink", "")
+
+
+def move_file(drive, file_id: str, target_folder_id: str):
+    file_info = drive.files().get(fileId=file_id, fields="parents").execute()
+    prev_parents = ",".join(file_info.get("parents", []))
+    drive.files().update(
+        fileId=file_id,
+        addParents=target_folder_id,
+        removeParents=prev_parents,
+        fields="id, parents",
+    ).execute()
+
+
+def render_pages(file_bytes: bytes, mime_type: str, filename: str) -> List[Image.Image]:
+    if mime_type == "application/pdf" or filename.lower().endswith(".pdf"):
+        doc = fitz.open(stream=file_bytes, filetype="pdf")
+        images = []
+        for page in doc:
+            pix = page.get_pixmap(dpi=250)
+            img = Image.open(io.BytesIO(pix.tobytes("png"))).convert("RGB")
+            images.append(img)
+        doc.close()
+        return images
+    else:
+        return [Image.open(io.BytesIO(file_bytes)).convert("RGB")]
+
+
+def analyze_page_with_gemini(client: genai.Client, img: Image.Image, prev_section: str) -> PageAnalysis:
+    prompt = f"""你是專業的台灣高中考卷圖片擷取助手。請檢視這張考卷頁面，找出所有「題目附圖」（包含幾何圖形、函數圖形、統計圖表、示意圖、表格圖等）。
+
+規則：
+1. 只框選題目中的附圖，略過純文字、頁首頁尾、考卷標題、浮水印、裝訂線與空白作答格。
+2. 框選座標 box_2d 為 [ymin, xmin, ymax, xmax]（0~1000 正規化座標），請完整包覆圖形旁的頂點字母（如 A, B, C）、角度標記與座標軸箭頭。
+3. 上一頁最後的大題為：「{prev_section}」。若本頁開頭沒有新的大題標題，請沿用此大題名稱。
+4. 若本頁完全沒有任何題目附圖，figures 請回傳空陣列 []。
+"""
+    response = client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=[img, prompt],
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=PageAnalysis,
+            temperature=0.1,
+        ),
+    )
+    return PageAnalysis.model_validate_json(response.text)
+
+
+def crop_with_padding(img: Image.Image, box_2d: List[int]) -> Optional[Image.Image]:
+    if len(box_2d) != 4:
+        return None
+    ymin, xmin, ymax, xmax = box_2d
+    if ymin >= ymax or xmin >= xmax:
+        return None
+
+    w, h = img.size
+    pad_x = int(w * PADDING_RATIO)
+    pad_y = int(h * PADDING_RATIO)
+
+    left = max(0, int(xmin / 1000 * w) - pad_x)
+    top = max(0, int(ymin / 1000 * h) - pad_y)
+    right = min(w, int(xmax / 1000 * w) + pad_x)
+    bottom = min(h, int(ymax / 1000 * h) + pad_y)
+
+    if right - left < 10 or bottom - top < 10:
+        return None
+    return img.crop((left, top, right, bottom))
+
+
+def update_main_row(sheets, row_idx: int, values: list):
+    sheets.spreadsheets().values().update(
+        spreadsheetId=SPREADSHEET_ID,
+        range=f"處理紀錄!D{row_idx}:J{row_idx}",
+        valueInputOption="USER_ENTERED",
+        body={"values": [values]},
+    ).execute()
+
+
+def append_detail_rows(sheets, rows: list):
+    if not rows:
+        return
+    sheets.spreadsheets().values().append(
+        spreadsheetId=SPREADSHEET_ID,
+        range="切圖明細!A:I",
+        valueInputOption="USER_ENTERED",
+        insertDataOption="INSERT_ROWS",
+        body={"values": rows},
+    ).execute()
+
+
+def main():
+    drive, sheets = get_google_services()
+    gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+
+    res = sheets.spreadsheets().values().get(
+        spreadsheetId=SPREADSHEET_ID,
+        range="處理紀錄!A2:J",
+    ).execute()
+    rows = res.get("values", [])
+
+    tasks = []
+    for idx, row in enumerate(rows, start=2):
+        status = row[3].strip() if len(row) > 3 else ""
+        file_id = row[2].strip() if len(row) > 2 else ""
+        filename = row[1].strip() if len(row) > 1 else ""
+        if status in ("排隊中", "重試") and file_id:
+            tasks.append((idx, filename, file_id))
+
+    if not tasks:
+        print("目前沒有狀態為「排隊中」或「重試」的考卷。")
+        return
+
+    for row_idx, filename, file_id in tasks:
+        start_time = time.time()
+        print(f"開始處理：{filename} (ID: {file_id})")
+
+        # 標記為處理中並寫入 Actions Log
+        log_cell = f'=HYPERLINK("{GITHUB_RUN_URL}", "查看 Log")' if GITHUB_RUN_URL else ""
+        update_main_row(sheets, row_idx, ["處理中", "", "", "", "", "", log_cell])
+
+        try:
+            meta = drive.files().get(fileId=file_id, fields="name, mimeType").execute()
+            real_name = meta["name"]
+            mime_type = meta["mimeType"]
+            stem_name = os.path.splitext(real_name)[0]
+
+            file_bytes = download_file(drive, file_id)
+            pages = render_pages(file_bytes, mime_type, real_name)
+            total_pages = len(pages)
+
+            prev_section = "未分類"
+            all_crops = []  # (page_num, fig, cropped_img)
+            for p_idx, page_img in enumerate(pages, start=1):
+                print(f"  分析第 {p_idx}/{total_pages} 頁...")
+                analysis = analyze_page_with_gemini(gemini_client, page_img, prev_section)
+                if analysis.last_section:
+                    prev_section = analysis.last_section
+
+                for fig in analysis.figures:
+                    cropped = crop_with_padding(page_img, fig.box_2d)
+                    if cropped is not None:
+                        all_crops.append((p_idx, fig, cropped))
+
+            elapsed = round(time.time() - start_time, 1)
+
+            if not all_crops:
+                move_file(drive, file_id, FOLDER_ID_PROCESSED)
+                update_main_row(
+                    sheets,
+                    row_idx,
+                    ["完成", total_pages, 0, "", elapsed, "本卷未偵測到題目附圖", log_cell],
+                )
+                print(f"完成：{real_name}（無附圖）")
+                continue
+
+            # 建立輸出資料夾並上傳圖片
+            out_folder_id, out_folder_link = create_drive_folder(drive, stem_name, FOLDER_ID_OUTPUT)
+            name_counter = {}
+            detail_rows = []
+
+            for p_idx, fig, cropped in all_crops:
+                sec = sanitize_name(fig.section) or "未分類"
+                qnum = format_qnum(fig.question_num)
+                sub = sanitize_name(fig.sub_question)
+
+                base_key = f"{sec}_{qnum}_{sub}" if sub else f"{sec}_{qnum}"
+                name_counter[base_key] = name_counter.get(base_key, 0) + 1
+                seq = name_counter[base_key]
+
+                out_filename = f"{base_key}.png" if seq == 1 else f"{base_key}_{seq}.png"
+                img_link = upload_png(drive, cropped, out_filename, out_folder_id)
+
+                detail_rows.append([
+                    now_str(),
+                    real_name,
+                    p_idx,
+                    sec,
+                    qnum,
+                    sub,
+                    out_filename,
+                    json.dumps(fig.box_2d),
+                    f'=HYPERLINK("{img_link}", "開啟圖片")' if img_link else "",
+                ])
+
+            append_detail_rows(sheets, detail_rows)
+            move_file(drive, file_id, FOLDER_ID_PROCESSED)
+
+            folder_cell = f'=HYPERLINK("{out_folder_link}", "開啟資料夾")' if out_folder_link else ""
+            update_main_row(
+                sheets,
+                row_idx,
+                ["完成", total_pages, len(detail_rows), folder_cell, elapsed, "", log_cell],
+            )
+            print(f"完成：{real_name}，共擷取 {len(detail_rows)} 張圖片。")
+
+        except Exception as e:
+            elapsed = round(time.time() - start_time, 1)
+            err_msg = str(e)[:300]
+            print(f"處理失敗：{filename} -> {err_msg}")
+            try:
+                move_file(drive, file_id, FOLDER_ID_MANUAL)
+            except Exception:
+                pass
+            update_main_row(
+                sheets,
+                row_idx,
+                ["失敗", "", "", "", elapsed, err_msg, log_cell],
+            )
+
+
+if __name__ == "__main__":
+    main()
