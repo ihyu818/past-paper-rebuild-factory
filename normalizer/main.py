@@ -48,6 +48,7 @@ ALREADY_PROCESSED_STATUSES = {
 REQUIRED_EXTRA_HEADERS = ["規格化檔名", "狀態", "答案註記", "辨識摘要", "歸檔位置", "錯誤訊息", "原頁數"]
 
 TW_TZ = timezone(timedelta(hours=8))
+CUT_QUEUE_TAB_NAME = os.environ.get("CUT_QUEUE_TAB_NAME", "處理紀錄").strip()
 
 
 # ===== Gemini Structured Output Schema =====
@@ -238,6 +239,10 @@ def build_standardized_filename(
 
 def now_tw_iso() -> str:
     return datetime.now(TW_TZ).isoformat(timespec="seconds")
+
+
+def now_tw_str() -> str:
+    return datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def escape_drive_q(value: str) -> str:
@@ -451,6 +456,35 @@ def cell_val(row: List[str], header_map: Dict[str, int], col_name: str) -> str:
     return str(row[idx - 1]).strip()
 
 
+def read_existing_cut_ids(sheets) -> Set[str]:
+    ids: Set[str] = set()
+    resp = sheets.spreadsheets().values().get(
+        spreadsheetId=SPREADSHEET_ID,
+        range=f"'{CUT_QUEUE_TAB_NAME}'!C2:C",
+    ).execute()
+    for row in resp.get("values", []):
+        if row and str(row[0]).strip():
+            ids.add(str(row[0]).strip())
+    return ids
+
+
+def append_to_cut_queue(
+    sheets, file_id: str, filename: str, web_view_link: str = ""
+) -> None:
+    if DRY_RUN:
+        return
+    url = web_view_link or f"https://drive.google.com/file/d/{file_id}/view"
+    safe_name = str(filename or "").replace('"', '""')
+    file_link = f'=HYPERLINK("{url}", "{safe_name}")'
+    sheets.spreadsheets().values().append(
+        spreadsheetId=SPREADSHEET_ID,
+        range=f"'{CUT_QUEUE_TAB_NAME}'!A:J",
+        valueInputOption="USER_ENTERED",
+        insertDataOption="INSERT_ROWS",
+        body={"values": [[now_tw_str(), file_link, file_id, "排隊中", "", "", "", "", "", ""]]},
+    ).execute()
+
+
 # ===== PDF 轉圖與 Gemini 辨識 =====
 def render_pdf_pages_pil(
     pdf_bytes: bytes, page_indices: List[int], dpi: int = 220
@@ -618,6 +652,7 @@ def main() -> int:
         return 0
 
     targets = pending_items[:BATCH_LIMIT]
+    existing_cut_ids = read_existing_cut_ids(sheets)
     summary_rows: List[Dict[str, str]] = []
     fail_count = 0
 
@@ -643,7 +678,7 @@ def main() -> int:
         try:
             file_meta = drive.files().get(
                 fileId=file_id,
-                fields="id, name, parents, description, md5Checksum",
+                fields="id, name, parents, description, md5Checksum, webViewLink",
                 supportsAllDrives=True,
             ).execute()
             actual_md5 = md5 or str(file_meta.get("md5Checksum", "")).lower()
@@ -746,6 +781,14 @@ def main() -> int:
                 if not orig_pages_str:
                     sheet_updates["原頁數"] = total_pages
                 update_row_cells(sheets, header_map, row_num, sheet_updates)
+                if status_text == "已規格化" and file_id not in existing_cut_ids:
+                    try:
+                        append_to_cut_queue(
+                            sheets, file_id, final_name, file_meta.get("webViewLink", "")
+                        )
+                        existing_cut_ids.add(file_id)
+                    except Exception as q_exc:
+                        print(f"  [提醒] 寫入切圖佇列失敗（稍後補掃即可）：{q_exc}")
 
             if actual_md5:
                 seen_md5[actual_md5] = {"job_id": job_id, "std_name": final_name}
