@@ -211,7 +211,6 @@ def analyze_page_with_gemini(
         config=types.GenerateContentConfig(
             response_mime_type="application/json",
             response_schema=PageAnalysis,
-            temperature=0.1,
         ),
     )
     return PageAnalysis.model_validate_json(response.text)
@@ -331,7 +330,7 @@ def refine_crop_with_gemini(
     c_right = min(W, int(xmax / 1000 * W) + pad_x)
     c_bottom = min(H, int(ymax / 1000 * H) + pad_y)
     if c_right - c_left < 10 or c_bottom - c_top < 10:
-        return None
+        return None, None
 
     coarse_img = page_img.crop((c_left, c_top, c_right, c_bottom))
     cw, ch = coarse_img.size
@@ -349,7 +348,6 @@ def refine_crop_with_gemini(
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
                 response_schema=RefinedBox,
-                temperature=0.1,
             ),
         )
         refined = RefinedBox.model_validate_json(response.text)
