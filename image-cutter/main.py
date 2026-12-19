@@ -193,6 +193,39 @@ def filter_contained_figures(
     return kept
 
 
+def call_gemini_with_retry(
+    client: genai.Client, contents: list, schema, backoffs=(5, 15, 30, 60)
+):
+    last_err = None
+    for attempt in range(len(backoffs) + 1):
+        try:
+            return client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=schema,
+                ),
+            )
+        except Exception as exc:
+            last_err = exc
+            err_text = str(exc)
+            retryable = any(
+                code in err_text
+                for code in (
+                    "429", "500", "502", "503", "504",
+                    "UNAVAILABLE", "RESOURCE_EXHAUSTED", "timeout", "Timeout",
+                )
+            )
+            if retryable and attempt < len(backoffs):
+                wait_s = backoffs[attempt]
+                print(f"    [重試] Gemini 暫時性錯誤：{err_text[:100]}，等待 {wait_s} 秒…")
+                time.sleep(wait_s)
+                continue
+            raise
+    raise RuntimeError(f"Gemini 呼叫失敗：{last_err}")
+
+
 def analyze_page_with_gemini(
     client: genai.Client, img: Image.Image, prev_section_num: str, prev_section: str
 ) -> PageAnalysis:
@@ -205,14 +238,7 @@ def analyze_page_with_gemini(
 4. 【大題延續】：上一頁最後的大題為「第 {prev_section_num or '無'} 大題：{prev_section}」。若本頁開頭沒有新的大題標題，請沿用此大題題號與名稱；大題題號請統一轉成阿拉伯數字（例如「一、單選題」→ section_num="1", section="單選"）。
 5. 【無圖處理】：若本頁完全沒有任何題幹或選項附圖，figures 請回傳空陣列 []。
 """
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=[img, prompt],
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=PageAnalysis,
-        ),
-    )
+    response = call_gemini_with_retry(client, [img, prompt], PageAnalysis)
     return PageAnalysis.model_validate_json(response.text)
 
 
@@ -342,14 +368,7 @@ def refine_crop_with_gemini(
 3. 若畫面邊緣出現隔壁選項的圖形或殘影，絕對不可框進去，只框選正中央的那一張圖。
 """
     try:
-        response = client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=[coarse_img, prompt],
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=RefinedBox,
-            ),
-        )
+        response = call_gemini_with_retry(client, [coarse_img, prompt], RefinedBox)
         refined = RefinedBox.model_validate_json(response.text)
         rymin, rxmin, rymax, rxmax = refined.box_2d
         if rymin < rymax and rxmin < rxmax:
@@ -517,7 +536,9 @@ def main():
         print("目前沒有狀態為「排隊中」或「重試」的考卷。")
         return
 
-    for row_idx, filename, file_id in tasks:
+    for task_i, (row_idx, filename, file_id) in enumerate(tasks):
+        if task_i > 0:
+            time.sleep(5)
         start_time = time.time()
         print(f"開始處理：{filename} (ID: {file_id})")
 
@@ -563,6 +584,8 @@ def main():
                     if fine_img is not None and rect is not None:
                         final_img = pixel_refine_crop(fine_img, margin_px=12)
                         page_results.append((fig, final_img, rect))
+                        time.sleep(1.5)
+
 
                 # 第二階段完成後，再次過濾被較大圖框包住超過 60% 的誤判殘片
                 for i, (fig1, img1, r1) in enumerate(page_results):
@@ -586,6 +609,9 @@ def main():
                     prev_section_num = sanitize_name(analysis.last_section_num)
                 if sanitize_name(analysis.last_section):
                     prev_section = normalize_section(analysis.last_section)
+                if p_idx < total_pages:
+                    time.sleep(3)
+
 
             elapsed = round(time.time() - start_time, 1)
 
