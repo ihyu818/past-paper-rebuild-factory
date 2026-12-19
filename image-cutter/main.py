@@ -315,10 +315,10 @@ def refine_crop_with_gemini(
     client: genai.Client, page_img: Image.Image, box_2d: List[int], is_option: bool = False
 ) -> Optional[Image.Image]:
     if len(box_2d) != 4:
-        return None
+        return None, None
     ymin, xmin, ymax, xmax = box_2d
     if ymin >= ymax or xmin >= xmax:
-        return None
+        return None, None
 
     W, H = page_img.size
     # 選項附圖改用 2% 粗切緩衝，避免把隔壁選項也切進來
@@ -364,11 +364,11 @@ def refine_crop_with_gemini(
 
             # 若四邊壓到黑線，自動在原頁上往外延伸救回完整圖形
             exp_rect = expand_if_touching_ink(page_img, (f_left, f_top, f_right, f_bottom))
-            return page_img.crop(exp_rect)
+            return page_img.crop(exp_rect), exp_rect
     except Exception as e:
         print(f"    二次精修失敗，改用粗切圖：{e}")
 
-    return coarse_img
+    return coarse_img, (c_left, c_top, c_right, c_bottom)
 
 
 def pixel_refine_crop(img: Image.Image, margin_px: int = 12) -> Image.Image:
@@ -387,13 +387,14 @@ def pixel_refine_crop(img: Image.Image, margin_px: int = 12) -> Image.Image:
         if stats[i, cv2.CC_STAT_AREA] >= 3:
             clean[labels == i] = 255
 
-    # 2. 移除靠近頂部或底部的水平分隔線（單列墨水寬度超過圖寬 70%）
-    row_ink = np.sum(clean > 0, axis=1)
-    top_zone = int(h * 0.18)
-    bot_zone = int(h * 0.85)
-    for y in range(h):
-        if (y < top_zone or y > bot_zone) and row_ink[y] > w * 0.70:
-            clean[max(0, y - 2):min(h, y + 3), :] = 0
+    # 2. 移除靠近頂部或底部的水平分隔線／框線（改用連通元件判斷，抗掃描傾斜）
+    num_l2, labels2, stats2, _ = cv2.connectedComponentsWithStats(clean, connectivity=8)
+    for i in range(1, num_l2):
+        cy = stats2[i, cv2.CC_STAT_TOP]
+        cw = stats2[i, cv2.CC_STAT_WIDTH]
+        ch = stats2[i, cv2.CC_STAT_HEIGHT]
+        if cw > w * 0.55 and ch < h * 0.15 and (cy < h * 0.18 or cy + ch > h * 0.85):
+            clean[labels2 == i] = 0
 
     # 3. 白帶偵測：移除最上方被空白隔開的「寬文字帶」或「貼頂殘留字」，同時保留窄小的頂點字母（如 C、y）
     row_has_ink = np.sum(clean > 0, axis=1) > 2
@@ -544,7 +545,7 @@ def main():
                 analysis = analyze_page_with_gemini(
                     gemini_client, page_img, prev_section_num, prev_section
                 )
-
+                page_results = []
                 for fig in filter_contained_figures(analysis.figures):
                     # 大題題號與名稱自動繼承（避免跨頁或題目較遠時漏填）
                     if sanitize_name(fig.section_num):
@@ -558,13 +559,31 @@ def main():
                         fig.section = prev_section
 
                     # 第一階段粗切 → 第二階段 AI 精修＋碰邊自動外擴 → OpenCV 像素修邊
-                    fine_img = refine_crop_with_gemini(
+                    fine_img, rect = refine_crop_with_gemini(
                         gemini_client, page_img, fig.box_2d, is_option=bool(sanitize_name(fig.option))
                     )
-                    if fine_img is not None:
+                    if fine_img is not None and rect is not None:
                         final_img = pixel_refine_crop(fine_img, margin_px=12)
-                        all_crops.append((p_idx, fig, final_img))
+                        page_results.append((fig, final_img, rect))
 
+                # 第二階段完成後，再次過濾被較大圖框包住超過 60% 的誤判殘片
+                for i, (fig1, img1, r1) in enumerate(page_results):
+                    area1 = max(1, (r1[2] - r1[0]) * (r1[3] - r1[1]))
+                    is_dup = False
+                    for j, (_, _, r2) in enumerate(page_results):
+                        if i == j:
+                            continue
+                        area2 = max(1, (r2[2] - r2[0]) * (r2[3] - r2[1]))
+                        if area2 <= area1:
+                            continue
+                        inter_w = max(0, min(r1[2], r2[2]) - max(r1[0], r2[0]))
+                        inter_h = max(0, min(r1[3], r2[3]) - max(r1[1], r2[1]))
+                        if (inter_w * inter_h) / area1 >= 0.60:
+                            is_dup = True
+                            break
+                    if not is_dup:
+                        all_crops.append((p_idx, fig1, img1))
+                
                 if sanitize_name(analysis.last_section_num):
                     prev_section_num = sanitize_name(analysis.last_section_num)
                 if sanitize_name(analysis.last_section):
