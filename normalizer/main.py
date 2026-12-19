@@ -67,7 +67,7 @@ class ExamMeta(BaseModel):
     )
     subject: Optional[str] = Field(
         default="",
-        description="例如：數學、數A、數B、數甲、數乙、國文、英文、物理、化學、生物、地科、歷史、地理、公民、自然、社會",
+        description="數學一律填 數（除非明確標示數A、數B、數甲、數乙才填 數A、數B、數甲、數乙）；其他科目如 國文、英文、物理、化學、生物、地科、歷史、地理、公民、自然、社會",
     )
     school: Optional[str] = Field(
         default="",
@@ -116,6 +116,19 @@ def normalize_exam_type(raw_exam: Any) -> str:
     return s
 
 
+def normalize_subject(raw_subject: Any) -> str:
+    s = clean_token(raw_subject)
+    if not s:
+        return ""
+    s_norm = s.replace("Ａ", "A").replace("Ｂ", "B").replace("ａ", "A").replace("ｂ", "B")
+    m = re.search(r"數學?[1-4一二三四()（）]*([AB甲乙])", s_norm, flags=re.IGNORECASE)
+    if m:
+        return f"數{m.group(1).upper()}"
+    if "數學" in s_norm or s_norm == "數":
+        return "數"
+    return s
+
+
 # ===== 檔名組裝區（未來想調整命名格式，只改這裡） =====
 def build_standardized_filename(
     meta: ExamMeta, job_id: str
@@ -128,7 +141,7 @@ def build_standardized_filename(
     sem = clean_token(meta.semester)
     exam = normalize_exam_type(meta.exam_type)
     grade = clean_token(meta.grade)
-    subject = clean_token(meta.subject)
+    subject = normalize_subject(meta.subject)
     school = clean_token(meta.school)
     confidence = clean_token(meta.confidence).lower()
 
@@ -424,7 +437,7 @@ def analyze_exam_header(
    - semester：學期數字，"1"（上學期）或 "2"（下學期）。
    - exam_type：統一寫成 "第1次段考"、"第2次段考"、"第3次段考"、"模擬考"、"週考"、"小考"。規則：第一次期中考／一段／第一次定期評量／未標數字的期中考 → "第1次段考"；第二次期中考／二段／第二次定期評量 → "第2次段考"；第三次定期評量／三段／期末考 → "第3次段考"。
    - grade：統一寫成 "國1"、"國2"、"國3"、"高1"、"高2"、"高3"（七/八/九年級分別轉成 國1/國2/國3）。
-   - subject：例如 "數學"、"數A"、"數B"、"數甲"、"數乙"、"國文"、"英文"、"物理"、"化學"、"生物"、"地科"、"歷史"、"地理"、"公民"、"自然"、"社會"（明確標示數A/數B/數甲/數乙才填，否則填 "數學"）。
+   - subject：數學科一律填 "數"（只有明確標示數A、數B、數甲、數乙時，才填 "數A"、"數B"、"數甲"、"數乙"）；其他科目如 "國文"、"英文"、"物理"、"化學"、"生物"、"地科"、"歷史"、"地理"、"公民"、"自然"、"社會"。
    - school：學校常用簡稱，例如「國立新竹高級中學」填 "新竹高中"、「臺北市立建國高級中學」填 "建國中學"、「新竹市立光華國民中學」填 "光華國中"。卷面無校名則填 ""。
    - has_answer：只要卷面含有答案、簡答、詳解或解答內容就填 true；純粹空白試題填 false。
    - confidence：只能填 "high"、"medium"、"low"。
@@ -621,6 +634,7 @@ def main() -> int:
                 pages_used = 2
 
             meta.exam_type = normalize_exam_type(meta.exam_type)
+            meta.subject = normalize_subject(meta.subject)
             paper_note = "附答案" if meta.has_answer else ""
 
             base_name, needs_manual, missing = build_standardized_filename(meta, job_id)
