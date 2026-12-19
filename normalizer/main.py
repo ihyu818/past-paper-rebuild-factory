@@ -137,13 +137,62 @@ def normalize_subject(raw_subject: Any) -> str:
     return s
 
 
+def extract_upload_timestamp(
+    job_id: str, upload_time_cell: str = "", file_desc: str = ""
+) -> str:
+    # 1. 最可靠：直接從 Job_ID (EX_YYYYMMDD_HHMMSS_NNN) 擷取
+    m = re.match(r"^EX_(\d{8})_(\d{6})(?:_|$)", str(job_id or "").strip())
+    if m:
+        return f"{m.group(1)}_{m.group(2)}"
+
+    # 2. 次要：從 Drive 檔案說明欄 JSON 讀取 uploadedAt
+    raw_desc = str(file_desc or "").strip()
+    if raw_desc.startswith("{"):
+        try:
+            desc_obj = json.loads(raw_desc)
+            if isinstance(desc_obj, dict):
+                uploaded_at = str(desc_obj.get("uploadedAt") or "").strip()
+                if uploaded_at:
+                    dt = datetime.fromisoformat(uploaded_at.replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=TW_TZ)
+                    return dt.astimezone(TW_TZ).strftime("%Y%m%d_%H%M%S")
+        except Exception:
+            pass
+
+    # 3. 備用：解析試算表「上傳時間」欄（相容 ISO 與 YYYY/MM/DD 上午/下午 HH:MM:SS）
+    raw_time = str(upload_time_cell or "").strip()
+    if raw_time:
+        try:
+            dt = datetime.fromisoformat(raw_time.replace("/", "-").replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=TW_TZ)
+            return dt.astimezone(TW_TZ).strftime("%Y%m%d_%H%M%S")
+        except Exception:
+            pass
+        m2 = re.match(
+            r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})\s*(上午|下午)?\s*(\d{1,2}):(\d{2})(?::(\d{2}))?$",
+            raw_time,
+        )
+        if m2:
+            y, mo, d, ampm, h, mi, s = m2.groups()
+            hour = int(h)
+            if ampm == "上午" and hour == 12:
+                hour = 0
+            elif ampm == "下午" and hour < 12:
+                hour += 12
+            return f"{int(y):04d}{int(mo):02d}{int(d):02d}_{hour:02d}{int(mi):02d}{int(s or 0):02d}"
+
+    return ""
+
+
 # ===== 檔名組裝區（未來想調整命名格式，只改這裡） =====
 def build_standardized_filename(
-    meta: ExamMeta, job_id: str
+    meta: ExamMeta, job_id: str, upload_ts: str = ""
 ) -> Tuple[str, bool, List[str]]:
     """
     回傳：(檔名不含版本尾碼, 是否需要人工確認, 缺漏欄位清單)
-    預設格式：{學年度}-{學期}_{考試別}_{年級}{科目}_{學校}.pdf（不加解答卷尾碼）
+    預設格式：{上傳日期}_{上傳時間}_{學年度}-{學期}_{考試別}_{年級}{科目}_{學校}.pdf
     """
     year = clean_token(meta.academic_year)
     sem = clean_token(meta.semester)
@@ -167,12 +216,13 @@ def build_standardized_filename(
 
     needs_manual = len(missing) > 0 or confidence == "low"
 
+    ts_prefix = clean_token(upload_ts) or extract_upload_timestamp(job_id)
     term_part = f"{year}-{sem}" if (year and sem) else (year or "未標學期")
     exam_part = exam or "未標考別"
     grade_subj_part = f"{grade}{subject}" if (grade or subject) else "未標年科"
     school_part = school or "未標校名"
 
-    parts = [term_part, exam_part, grade_subj_part, school_part]
+    parts = [ts_prefix, term_part, exam_part, grade_subj_part, school_part]
 
     if needs_manual:
         tail = job_id.split("_")[-1] if "_" in job_id else job_id[-4:]
