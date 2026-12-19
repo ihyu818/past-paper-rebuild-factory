@@ -69,9 +69,13 @@ class ExamMeta(BaseModel):
         default="",
         description="數學一律填 數（除非明確標示數A、數B、數甲、數乙才填 數A、數B、數甲、數乙）；其他科目如 國文、英文、物理、化學、生物、地科、歷史、地理、公民、自然、社會",
     )
+    school_raw: Optional[str] = Field(
+        default="",
+        description="逐字照抄考卷抬頭上印的完整校名（例如 臺北市立第一女子高級中學）；卷面無校名填空字串",
+    )
     school: Optional[str] = Field(
         default="",
-        description="學校常用簡稱，例如 新竹高中、建國中學、光華國中；卷面無校名填空字串",
+        description="依據 school_raw 轉成學校常用簡稱，例如 新竹高中、建國中學、北一女中、光華國中；卷面無校名填空字串",
     )
     has_answer: bool = Field(
         default=False,
@@ -93,6 +97,10 @@ def clean_token(value: Any) -> str:
     s = str(value or "").strip()
     s = re.sub(r'[\\/:*?"<>|\r\n\t\s]+', "", s)
     return s.strip("._")
+
+
+def md_cell(value: Any) -> str:
+    return str(value or "").replace("\r", " ").replace("\n", " ").replace("|", "&#124;").strip()
 
 
 def normalize_exam_type(raw_exam: Any) -> str:
@@ -395,7 +403,7 @@ def cell_val(row: List[str], header_map: Dict[str, int], col_name: str) -> str:
 
 # ===== PDF 轉圖與 Gemini 辨識 =====
 def render_pdf_pages_pil(
-    pdf_bytes: bytes, page_indices: List[int], dpi: int = 180
+    pdf_bytes: bytes, page_indices: List[int], dpi: int = 220
 ) -> Tuple[int, List[Image.Image]]:
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     try:
@@ -410,7 +418,7 @@ def render_pdf_pages_pil(
             page = doc[idx]
             rect = page.rect
             max_pt = max(rect.width, rect.height, 1.0)
-            scale = min(dpi / 72.0, 2000.0 / max_pt)
+            scale = min(dpi / 72.0, 2800.0 / max_pt)
             pix = page.get_pixmap(
                 matrix=fitz.Matrix(scale, scale), colorspace=fitz.csRGB, alpha=False
             )
@@ -438,7 +446,8 @@ def analyze_exam_header(
    - exam_type：統一寫成 "第1次段考"、"第2次段考"、"第3次段考"、"模擬考"、"週考"、"小考"。規則：第一次期中考／一段／第一次定期評量／未標數字的期中考 → "第1次段考"；第二次期中考／二段／第二次定期評量 → "第2次段考"；第三次定期評量／三段／期末考 → "第3次段考"。
    - grade：統一寫成 "國1"、"國2"、"國3"、"高1"、"高2"、"高3"（七/八/九年級分別轉成 國1/國2/國3）。
    - subject：數學科一律填 "數"（只有明確標示數A、數B、數甲、數乙時，才填 "數A"、"數B"、"數甲"、"數乙"）；其他科目如 "國文"、"英文"、"物理"、"化學"、"生物"、"地科"、"歷史"、"地理"、"公民"、"自然"、"社會"。
-   - school：學校常用簡稱，例如「國立新竹高級中學」填 "新竹高中"、「臺北市立建國高級中學」填 "建國中學"、「新竹市立光華國民中學」填 "光華國中"。卷面無校名則填 ""。
+   - school_raw：務必先仔細逐字照抄考卷抬頭、頁首或浮水印上印的完整校名（例如「臺北市立第一女子高級中學」），不要憑印象猜測或置換成其他學校；卷面無校名填 ""。
+   - school：依據 school_raw 轉成學校常用簡稱，例如「國立新竹高級中學」填 "新竹高中"、「臺北市立建國高級中學」填 "建國中學"、「臺北市立第一女子高級中學」填 "北一女中"、「新竹市立光華國民中學」填 "光華國中"。卷面無校名填 ""。
    - has_answer：只要卷面含有答案、簡答、詳解或解答內容就填 true；純粹空白試題填 false。
    - confidence：只能填 "high"、"medium"、"low"。
    - needs_second_page：若第 1 頁像是封面、空白、模糊或缺少抬頭（學期/考別/學校/科目），請設為 true。
@@ -482,13 +491,15 @@ def summarize_result(
     ]
     if paper_note:
         bits.append(paper_note)
+    if meta.school_raw and meta.school_raw.strip():
+        bits.append(f"抬頭校名={meta.school_raw.strip()}")
     if missing:
         bits.append(f"缺={','.join(missing)}")
     if version_bumped:
         bits.append("撞名已加版本尾碼")
     if meta.note and meta.note.strip():
         bits.append(meta.note.strip())
-    return " | ".join(bits)
+    return "；".join(bits)
 
 
 def append_github_summary(results: List[Dict[str, str]]) -> None:
@@ -504,7 +515,7 @@ def append_github_summary(results: List[Dict[str, str]]) -> None:
     ]
     for r in results:
         lines.append(
-            f"| `{r['job_id']}` | {r['orig_name']} | `{r['new_name']}` | {r['answer_note']} | {r['status']} | {r['folder']} | {r['note']} |"
+            f"| `{md_cell(r['job_id'])}` | {md_cell(r['orig_name'])} | `{md_cell(r['new_name'])}` | {md_cell(r['answer_note'])} | {md_cell(r['status'])} | {md_cell(r['folder'])} | {md_cell(r['note'])} |"
         )
     with open(summary_path, "a", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
@@ -618,7 +629,7 @@ def main() -> int:
 
             # 下載 PDF 並轉出第 1 頁辨識
             pdf_bytes = download_drive_file(drive, file_id)
-            total_pages, imgs_p1 = render_pdf_pages_pil(pdf_bytes, [0], dpi=180)
+            total_pages, imgs_p1 = render_pdf_pages_pil(pdf_bytes, [0], dpi=220)
             if not imgs_p1:
                 raise RuntimeError("PDF 無有效頁面")
 
@@ -629,7 +640,7 @@ def main() -> int:
             _, draft_manual, _ = build_standardized_filename(meta, job_id)
             if total_pages >= 2 and (meta.needs_second_page or draft_manual):
                 print("  → 第 1 頁資訊不足，補送第 1～2 頁重新辨識…")
-                _, imgs_p12 = render_pdf_pages_pil(pdf_bytes, [0, 1], dpi=160)
+                _, imgs_p12 = render_pdf_pages_pil(pdf_bytes, [0, 1], dpi=180)
                 meta = analyze_exam_header(gemini_client, imgs_p12, orig_name)
                 pages_used = 2
 
