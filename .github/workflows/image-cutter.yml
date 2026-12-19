@@ -1,0 +1,36 @@
+name: Exam Image Cutter
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: exam-image-cutter
+  cancel-in-progress: false
+
+jobs:
+  cut-images:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r image-cutter/requirements.txt
+
+      - name: Run image cutter
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+          SPREADSHEET_ID: ${{ secrets.SPREADSHEET_ID }}
+          FOLDER_ID_INPUT: ${{ secrets.FOLDER_ID_INPUT }}
+          FOLDER_ID_OUTPUT: ${{ secrets.FOLDER_ID_OUTPUT }}
+          FOLDER_ID_PROCESSED: ${{ secrets.FOLDER_ID_PROCESSED }}
+          FOLDER_ID_MANUAL: ${{ secrets.FOLDER_ID_MANUAL }}
+        run: python image-cutter/main.py
