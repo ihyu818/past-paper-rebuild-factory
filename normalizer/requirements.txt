@@ -1,0 +1,7 @@
+pymupdf
+pillow
+pydantic
+google-genai
+google-api-python-client
+google-auth
+requests
