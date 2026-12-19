@@ -2,6 +2,10 @@ name: Exam Image Cutter
 
 on:
   workflow_dispatch:
+  workflow_run:
+    workflows: ["001 Normalize Exam Filenames"]
+    types:
+      - completed
 
 concurrency:
   group: exam-image-cutter
@@ -9,6 +13,7 @@ concurrency:
 
 jobs:
   cut-images:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
