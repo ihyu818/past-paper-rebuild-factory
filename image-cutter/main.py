@@ -7,6 +7,8 @@ from datetime import datetime, timezone, timedelta
 from typing import List, Optional
 
 import fitz  # PyMuPDF
+import cv2
+import numpy as np
 from PIL import Image
 from pydantic import BaseModel, Field
 from google import genai
@@ -34,7 +36,8 @@ if os.environ.get("GITHUB_SERVER_URL") and os.environ.get("GITHUB_REPOSITORY") a
 TW_TZ = timezone(timedelta(hours=8))
 GEMINI_MODEL = "gemini-3.5-flash-lite"
 COARSE_PADDING_RATIO = 0.05  # 第一階段粗框外擴 5%（確保圖形與座標軸絕不被切斷）
-FINE_PADDING_RATIO = 0.01    # 第二階段局部精修外擴 1%（貼齊圖形邊緣）
+FINE_PADDING_RATIO = 0.03    # 第二階段局部精修多留 3%（防截斷，後續交由 OpenCV 精準修邊）
+
 
 
 
@@ -227,6 +230,74 @@ def refine_crop_with_gemini(client: genai.Client, coarse_img: Image.Image) -> Im
         print(f"    二次精修失敗，改用粗切圖：{e}")
         return coarse_img
 
+def pixel_refine_crop(img: Image.Image, margin_px: int = 12) -> Image.Image:
+    # 轉成灰階並二值化（黑線/文字變 255，白底變 0）
+    arr = np.array(img.convert("RGB"))
+    gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+    _, binary = cv2.threshold(gray, 215, 255, cv2.THRESH_BINARY_INV)
+    h, w = binary.shape
+    if h < 20 or w < 20:
+        return img
+
+    # 1. 清除極微小的掃描雜點（面積小於 3 像素）
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
+    clean = np.zeros_like(binary)
+    for i in range(1, num_labels):
+        if stats[i, cv2.CC_STAT_AREA] >= 3:
+            clean[labels == i] = 255
+
+    # 2. 移除靠近頂部或底部的水平分隔線（單列墨水寬度超過圖寬 70%）
+    row_ink = np.sum(clean > 0, axis=1)
+    top_zone = int(h * 0.18)
+    bot_zone = int(h * 0.85)
+    for y in range(h):
+        if (y < top_zone or y > bot_zone) and row_ink[y] > w * 0.70:
+            clean[max(0, y - 2):min(h, y + 3), :] = 0
+
+    # 3. 白帶偵測：移除最上方被空白隔開的「寬文字帶」或「貼頂殘留字」，同時保留窄小的頂點字母（如 C、y）
+    row_has_ink = np.sum(clean > 0, axis=1) > 2
+    bands = []
+    in_band = False
+    start_y = 0
+    for y, has in enumerate(row_has_ink):
+        if has and not in_band:
+            start_y = y
+            in_band = True
+        elif not has and in_band:
+            bands.append((start_y, y - 1))
+            in_band = False
+    if in_band:
+        bands.append((start_y, h - 1))
+
+    if len(bands) >= 2:
+        main_idx = max(range(len(bands)), key=lambda idx: bands[idx][1] - bands[idx][0])
+        main_h = bands[main_idx][1] - bands[main_idx][0]
+        for idx in range(main_idx):
+            b_start, b_end = bands[idx]
+            b_h = b_end - b_start
+            gap = bands[idx + 1][0] - b_end
+            # 計算該水平區塊的實際寬度
+            cols = np.where(np.sum(clean[b_start:b_end + 1, :] > 0, axis=0) > 0)[0]
+            b_w = (cols[-1] - cols[0]) if len(cols) > 0 else 0
+            # 若高度較扁、與主圖有明顯白帶空隙，且屬於「較寬文字行」或「直接貼齊頂部邊緣」，則視為雜訊切除
+            if b_h < main_h * 0.25 and gap >= 6 and (b_w > w * 0.35 or b_start <= 2):
+                clean[b_start:b_end + 1, :] = 0
+
+    # 4. 依剩餘有效墨水像素抓出精準外框，四周統一留白 12 像素
+    coords = cv2.findNonZero(clean)
+    if coords is None:
+        return img
+    x, y, bw, bh = cv2.boundingRect(coords)
+
+    left = max(0, x - margin_px)
+    top = max(0, y - margin_px)
+    right = min(w, x + bw + margin_px)
+    bottom = min(h, y + bh + margin_px)
+
+    if (right - left) < 20 or (bottom - top) < 20:
+        return img
+    return img.crop((left, top, right, bottom))
+
 
 def update_main_row(sheets, row_idx: int, values: list):
     sheets.spreadsheets().values().update(
@@ -314,7 +385,8 @@ def main():
                     coarse_img = crop_with_padding(page_img, fig.box_2d, COARSE_PADDING_RATIO)
                     if coarse_img is not None:
                         fine_img = refine_crop_with_gemini(gemini_client, coarse_img)
-                        all_crops.append((p_idx, fig, fine_img))
+                        final_img = pixel_refine_crop(fine_img, margin_px=12)
+                        all_crops.append((p_idx, fig, final_img))
 
                 if sanitize_name(analysis.last_section_num):
                     prev_section_num = sanitize_name(analysis.last_section_num)
