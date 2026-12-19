@@ -160,6 +160,39 @@ def render_pages(file_bytes: bytes, mime_type: str, filename: str) -> List[Image
         return [Image.open(io.BytesIO(file_bytes)).convert("RGB")]
 
 
+def filter_contained_figures(
+    figures: List[FigureItem], threshold: float = 0.70
+) -> List[FigureItem]:
+    """過濾掉被其他較大圖框包住超過 70% 面積的重複誤判小框"""
+    kept = []
+    for i, f1 in enumerate(figures):
+        if len(f1.box_2d) != 4:
+            continue
+        y1_min, x1_min, y1_max, x1_max = f1.box_2d
+        area1 = max(0, y1_max - y1_min) * max(0, x1_max - x1_min)
+        if area1 <= 0:
+            continue
+
+        is_contained = False
+        for j, f2 in enumerate(figures):
+            if i == j or len(f2.box_2d) != 4:
+                continue
+            y2_min, x2_min, y2_max, x2_max = f2.box_2d
+            area2 = max(0, y2_max - y2_min) * max(0, x2_max - x2_min)
+            if area2 <= area1:
+                continue
+
+            inter_w = max(0, min(x1_max, x2_max) - max(x1_min, x2_min))
+            inter_h = max(0, min(y1_max, y2_max) - max(y1_min, y2_min))
+            if (inter_w * inter_h) / area1 >= threshold:
+                is_contained = True
+                break
+
+        if not is_contained:
+            kept.append(f1)
+    return kept
+
+
 def analyze_page_with_gemini(
     client: genai.Client, img: Image.Image, prev_section_num: str, prev_section: str
 ) -> PageAnalysis:
@@ -167,7 +200,7 @@ def analyze_page_with_gemini(
 
 規則：
 1. 【選項附圖拆開框選】：如果題目的選項本身是圖形（例如 (1)~(5) 或 (A)~(E) 各有一張圖），必須將「每一個選項」各自獨立框選成一筆資料，並在 option 欄位填入該選項編號（如 1、2 或 A、B，不含括號），絕對不可把多個選項框在同一張圖裡。若是題幹附圖，option 請留空字串。
-2. 【嚴格排除雜訊】：只框選純圖形與其附屬標記（頂點字母如 A, B, C、座標如 (4,0)、角度符號、座標軸箭頭），嚴格排除圖形上方或下方的題幹說明文字、備註（如「註：...」）、水平分隔線、頁首頁尾、浮水印與空白作答格。
+2. 【嚴格排除雜訊】：只框選純圖形與其附屬標記（頂點字母如 A, B, C、座標如 (4,0)、角度符號、座標軸箭頭），嚴格排除選項編號（如 (1)~(5)、(A)~(E)）、圖形上方或下方的題幹說明文字、備註（如「註：...」）、水平分隔線、頁首頁尾、浮水印與空白作答格。
 3. 【座標格式】：box_2d 為 [ymin, xmin, ymax, xmax]（0~1000 正規化座標），邊界請緊貼圖形與頂點字母。
 4. 【大題延續】：上一頁最後的大題為「第 {prev_section_num or '無'} 大題：{prev_section}」。若本頁開頭沒有新的大題標題，請沿用此大題題號與名稱；大題題號請統一轉成阿拉伯數字（例如「一、單選題」→ section_num="1", section="單選"）。
 5. 【無圖處理】：若本頁完全沒有任何題幹或選項附圖，figures 請回傳空陣列 []。
@@ -279,7 +312,7 @@ def expand_if_touching_ink(
 
 
 def refine_crop_with_gemini(
-    client: genai.Client, page_img: Image.Image, box_2d: List[int]
+    client: genai.Client, page_img: Image.Image, box_2d: List[int], is_option: bool = False
 ) -> Optional[Image.Image]:
     if len(box_2d) != 4:
         return None
@@ -288,8 +321,10 @@ def refine_crop_with_gemini(
         return None
 
     W, H = page_img.size
-    pad_x = int(W * COARSE_PADDING_RATIO)
-    pad_y = int(H * COARSE_PADDING_RATIO)
+    # 選項附圖改用 2% 粗切緩衝，避免把隔壁選項也切進來
+    pad_ratio = 0.02 if is_option else COARSE_PADDING_RATIO
+    pad_x = int(W * pad_ratio)
+    pad_y = int(H * pad_ratio)
 
     c_left = max(0, int(xmin / 1000 * W) - pad_x)
     c_top = max(0, int(ymin / 1000 * H) - pad_y)
@@ -302,9 +337,10 @@ def refine_crop_with_gemini(
     cw, ch = coarse_img.size
 
     prompt = """這是一張從高中數學考卷粗切下來的局部放大圖。
-請找出畫面中主要數學圖形的精準邊界框 box_2d [ymin, xmin, ymax, xmax]（範圍 0 到 1000）：
+請找出畫面「正中央」單一主要數學圖形的精準邊界框 box_2d [ymin, xmin, ymax, xmax]（範圍 0 到 1000）：
 1. 必須完整保留所有圖形線條、座標軸與箭頭、頂點字母（如 A, B, C, O）、座標標記（如 (4,0)）與角度符號。
-2. 嚴格切除圖形上方或周圍多餘的水平分隔線、題目說明文字、備註文字（如「註：...」）、隔壁選項殘影與空白邊界。
+2. 嚴格切除選項編號（如 (1)~(5)、(A)~(E)）、水平分隔線、題目說明文字、備註文字（如「註：...」）與空白邊界。
+3. 若畫面邊緣出現隔壁選項的圖形或殘影，絕對不可框進去，只框選正中央的那一張圖。
 """
     try:
         response = client.models.generate_content(
@@ -509,7 +545,7 @@ def main():
                     gemini_client, page_img, prev_section_num, prev_section
                 )
 
-                for fig in analysis.figures:
+                for fig in filter_contained_figures(analysis.figures):
                     # 大題題號與名稱自動繼承（避免跨頁或題目較遠時漏填）
                     if sanitize_name(fig.section_num):
                         prev_section_num = sanitize_name(fig.section_num)
@@ -522,7 +558,9 @@ def main():
                         fig.section = prev_section
 
                     # 第一階段粗切 → 第二階段 AI 精修＋碰邊自動外擴 → OpenCV 像素修邊
-                    fine_img = refine_crop_with_gemini(gemini_client, page_img, fig.box_2d)
+                    fine_img = refine_crop_with_gemini(
+                        gemini_client, page_img, fig.box_2d, is_option=bool(sanitize_name(fig.option))
+                    )
                     if fine_img is not None:
                         final_img = pixel_refine_crop(fine_img, margin_px=12)
                         all_crops.append((p_idx, fig, final_img))
