@@ -33,7 +33,9 @@ if os.environ.get("GITHUB_SERVER_URL") and os.environ.get("GITHUB_REPOSITORY") a
 
 TW_TZ = timezone(timedelta(hours=8))
 GEMINI_MODEL = "gemini-3.5-flash-lite"
-PADDING_RATIO = 0.003  # 裁切四邊外擴 0.3%，避免切到頂點字母或座標軸箭頭
+COARSE_PADDING_RATIO = 0.05  # 第一階段粗框外擴 5%（確保圖形與座標軸絕不被切斷）
+FINE_PADDING_RATIO = 0.01    # 第二階段局部精修外擴 1%（貼齊圖形邊緣）
+
 
 
 # ===== Gemini Structured Output Schema =====
@@ -51,6 +53,8 @@ class PageAnalysis(BaseModel):
     last_section: str = Field(description="本頁最後出現的大題名稱簡稱（供下一頁延續上下文）")
     figures: List[FigureItem] = Field(default_factory=list, description="本頁偵測到的所有題目附圖清單")
 
+class RefinedBox(BaseModel):
+    box_2d: List[int] = Field(description="緊貼純圖形與所有頂點字母、座標軸的精準邊界框 [ymin, xmin, ymax, xmax]，範圍 0 到 1000")
 
 def now_str() -> str:
     return datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S")
@@ -76,6 +80,21 @@ def get_google_services():
 
 def sanitize_name(text: str) -> str:
     return re.sub(r'[\\/:*?"<>|\s]+', "", str(text or "")).strip()
+
+
+def normalize_section(text: str) -> str:
+    s = sanitize_name(text)
+    mapping = {
+        "單一選擇": "單選",
+        "單選題": "單選",
+        "多重選擇": "多選",
+        "多選題": "多選",
+        "選填題": "選填",
+        "填充題": "填充",
+        "計算題": "計算",
+        "混合題": "混合",
+    }
+    return mapping.get(s, s) or "未分類"
 
 
 def format_qnum(qnum: str) -> str:
@@ -162,7 +181,9 @@ def analyze_page_with_gemini(
     return PageAnalysis.model_validate_json(response.text)
 
 
-def crop_with_padding(img: Image.Image, box_2d: List[int]) -> Optional[Image.Image]:
+def crop_with_padding(
+    img: Image.Image, box_2d: List[int], padding_ratio: float
+) -> Optional[Image.Image]:
     if len(box_2d) != 4:
         return None
     ymin, xmin, ymax, xmax = box_2d
@@ -170,8 +191,8 @@ def crop_with_padding(img: Image.Image, box_2d: List[int]) -> Optional[Image.Ima
         return None
 
     w, h = img.size
-    pad_x = int(w * PADDING_RATIO)
-    pad_y = int(h * PADDING_RATIO)
+    pad_x = int(w * padding_ratio)
+    pad_y = int(h * padding_ratio)
 
     left = max(0, int(xmin / 1000 * w) - pad_x)
     top = max(0, int(ymin / 1000 * h) - pad_y)
@@ -181,6 +202,30 @@ def crop_with_padding(img: Image.Image, box_2d: List[int]) -> Optional[Image.Ima
     if right - left < 10 or bottom - top < 10:
         return None
     return img.crop((left, top, right, bottom))
+
+
+def refine_crop_with_gemini(client: genai.Client, coarse_img: Image.Image) -> Image.Image:
+    prompt = """這是一張從高中數學考卷粗切下來的局部放大圖。
+請找出畫面中主要數學圖形的精準邊界框 box_2d [ymin, xmin, ymax, xmax]（範圍 0 到 1000）：
+1. 必須完整保留所有圖形線條、座標軸與箭頭、頂點字母（如 A, B, C, O）、座標標記（如 (4,0)）與角度符號。
+2. 嚴格切除圖形上方或周圍多餘的水平分隔線、題目說明文字、備註文字（如「註：...」）與空白邊界。
+"""
+    try:
+        response = client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=[coarse_img, prompt],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=RefinedBox,
+                temperature=0.1,
+            ),
+        )
+        refined = RefinedBox.model_validate_json(response.text)
+        fine_img = crop_with_padding(coarse_img, refined.box_2d, FINE_PADDING_RATIO)
+        return fine_img if fine_img is not None else coarse_img
+    except Exception as e:
+        print(f"    二次精修失敗，改用粗切圖：{e}")
+        return coarse_img
 
 
 def update_main_row(sheets, row_idx: int, values: list):
@@ -252,15 +297,29 @@ def main():
                 analysis = analyze_page_with_gemini(
                     gemini_client, page_img, prev_section_num, prev_section
                 )
-                if analysis.last_section_num:
-                    prev_section_num = analysis.last_section_num
-                if analysis.last_section:
-                    prev_section = analysis.last_section
 
                 for fig in analysis.figures:
-                    cropped = crop_with_padding(page_img, fig.box_2d)
-                    if cropped is not None:
-                        all_crops.append((p_idx, fig, cropped))
+                    # 大題題號與名稱自動繼承（避免跨頁或題目較遠時漏填）
+                    if sanitize_name(fig.section_num):
+                        prev_section_num = sanitize_name(fig.section_num)
+                    else:
+                        fig.section_num = prev_section_num
+
+                    if sanitize_name(fig.section) and fig.section != "未分類":
+                        prev_section = normalize_section(fig.section)
+                    else:
+                        fig.section = prev_section
+
+                    # 第一階段粗切（留 5% 緩衝）→ 第二階段 AI 精修
+                    coarse_img = crop_with_padding(page_img, fig.box_2d, COARSE_PADDING_RATIO)
+                    if coarse_img is not None:
+                        fine_img = refine_crop_with_gemini(gemini_client, coarse_img)
+                        all_crops.append((p_idx, fig, fine_img))
+
+                if sanitize_name(analysis.last_section_num):
+                    prev_section_num = sanitize_name(analysis.last_section_num)
+                if sanitize_name(analysis.last_section):
+                    prev_section = normalize_section(analysis.last_section)
 
             elapsed = round(time.time() - start_time, 1)
 
@@ -281,7 +340,7 @@ def main():
 
             for p_idx, fig, cropped in all_crops:
                 sec_num = sanitize_name(fig.section_num)
-                sec = sanitize_name(fig.section) or "未分類"
+                sec = normalize_section(fig.section)
                 qnum = format_qnum(fig.question_num)
                 sub = sanitize_name(fig.sub_question)
                 opt = sanitize_name(fig.option).strip("()（）")
