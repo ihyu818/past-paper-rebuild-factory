@@ -1,0 +1,52 @@
+name: 001 Normalize Exam Filenames
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "試跑預覽（不搬移檔案、不改試算表）"
+        type: boolean
+        default: true
+      batch_limit:
+        description: "單次最多處理幾份"
+        type: string
+        default: "20"
+
+concurrency:
+  group: normalize-filenames
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  normalize:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r normalizer/requirements.txt
+
+      - name: Run filename normalizer
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+          BATCH_LIMIT: ${{ inputs.batch_limit || '20' }}
+          SHEET_TAB_NAME: "對外重製任務"
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-3.5-flash-lite' }}
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+          SPREADSHEET_ID: ${{ secrets.SPREADSHEET_ID }}
+          DRIVE_ROOT_FOLDER_ID: ${{ secrets.DRIVE_ROOT_FOLDER_ID }}
+        run: python normalizer/main.py
