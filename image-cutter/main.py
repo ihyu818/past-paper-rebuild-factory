@@ -207,11 +207,104 @@ def crop_with_padding(
     return img.crop((left, top, right, bottom))
 
 
-def refine_crop_with_gemini(client: genai.Client, coarse_img: Image.Image) -> Image.Image:
+def expand_if_touching_ink(
+    page_img: Image.Image, rect: tuple, max_expand: int = 150
+) -> tuple:
+    """檢查裁切框四邊是否壓到黑線；若有，在原頁上往外延伸直到遇到乾淨白帶"""
+    W, H = page_img.size
+    left, top, right, bottom = rect
+
+    px0 = max(0, left - max_expand)
+    py0 = max(0, top - max_expand)
+    px1 = min(W, right + max_expand)
+    py1 = min(H, bottom + max_expand)
+
+    patch = np.array(page_img.crop((px0, py0, px1, py1)).convert("L"))
+    ink = patch < 215  # True 代表有墨水像素
+    ph, pw = ink.shape
+
+    l, t, r, b = left - px0, top - py0, right - px0, bottom - py0
+    gap_stop = 14  # 連續 14 像素全白才停（可完整救回箭頭旁的 x、L1 等字母）
+
+    # 右邊碰線 → 往右擴張
+    if r < pw and np.any(ink[t:b, max(0, r - 2):r]):
+        streak = 0
+        while r < pw:
+            if np.any(ink[t:b, r]):
+                streak = 0
+            else:
+                streak += 1
+                if streak >= gap_stop:
+                    break
+            r += 1
+
+    # 左邊碰線 → 往左擴張
+    if l > 0 and np.any(ink[t:b, l:min(pw, l + 2)]):
+        streak = 0
+        while l > 0:
+            if np.any(ink[t:b, l - 1]):
+                streak = 0
+            else:
+                streak += 1
+                if streak >= gap_stop:
+                    break
+            l -= 1
+
+    # 下邊碰線 → 往下擴張
+    if b < ph and np.any(ink[max(0, b - 2):b, l:r]):
+        streak = 0
+        while b < ph:
+            if np.any(ink[b, l:r]):
+                streak = 0
+            else:
+                streak += 1
+                if streak >= gap_stop:
+                    break
+            b += 1
+
+    # 上邊碰線 → 往上微擴（上限較小，避免吃到上方題目文字）
+    if t > 0 and np.any(ink[t:min(ph, t + 2), l:r]):
+        streak = 0
+        top_limit = max(0, t - 45)
+        while t > top_limit:
+            if np.any(ink[t - 1, l:r]):
+                streak = 0
+            else:
+                streak += 1
+                if streak >= gap_stop:
+                    break
+            t -= 1
+
+    return (px0 + l, py0 + t, px0 + r, py0 + b)
+
+
+def refine_crop_with_gemini(
+    client: genai.Client, page_img: Image.Image, box_2d: List[int]
+) -> Optional[Image.Image]:
+    if len(box_2d) != 4:
+        return None
+    ymin, xmin, ymax, xmax = box_2d
+    if ymin >= ymax or xmin >= xmax:
+        return None
+
+    W, H = page_img.size
+    pad_x = int(W * COARSE_PADDING_RATIO)
+    pad_y = int(H * COARSE_PADDING_RATIO)
+
+    c_left = max(0, int(xmin / 1000 * W) - pad_x)
+    c_top = max(0, int(ymin / 1000 * H) - pad_y)
+    c_right = min(W, int(xmax / 1000 * W) + pad_x)
+    c_bottom = min(H, int(ymax / 1000 * H) + pad_y)
+    if c_right - c_left < 10 or c_bottom - c_top < 10:
+        return None
+
+    coarse_img = page_img.crop((c_left, c_top, c_right, c_bottom))
+    cw, ch = coarse_img.size
+
     prompt = """這是一張從高中數學考卷粗切下來的局部放大圖。
 請找出畫面中主要數學圖形的精準邊界框 box_2d [ymin, xmin, ymax, xmax]（範圍 0 到 1000）：
 1. 必須完整保留所有圖形線條、座標軸與箭頭、頂點字母（如 A, B, C, O）、座標標記（如 (4,0)）與角度符號。
-2. 嚴格切除圖形上方或周圍多餘的水平分隔線、題目說明文字、備註文字（如「註：...」）與空白邊界。
+2. 嚴格切除圖形上方或周圍多餘的水平分隔線、題目說明文字、備註文字（如「註：...」）、隔壁選項殘影與空白邊界。
 """
     try:
         response = client.models.generate_content(
@@ -224,11 +317,23 @@ def refine_crop_with_gemini(client: genai.Client, coarse_img: Image.Image) -> Im
             ),
         )
         refined = RefinedBox.model_validate_json(response.text)
-        fine_img = crop_with_padding(coarse_img, refined.box_2d, FINE_PADDING_RATIO)
-        return fine_img if fine_img is not None else coarse_img
+        rymin, rxmin, rymax, rxmax = refined.box_2d
+        if rymin < rymax and rxmin < rxmax:
+            f_pad_x = int(cw * FINE_PADDING_RATIO)
+            f_pad_y = int(ch * FINE_PADDING_RATIO)
+            f_left = c_left + max(0, int(rxmin / 1000 * cw) - f_pad_x)
+            f_top = c_top + max(0, int(rymin / 1000 * ch) - f_pad_y)
+            f_right = c_left + min(cw, int(rxmax / 1000 * cw) + f_pad_x)
+            f_bottom = c_top + min(ch, int(rymax / 1000 * ch) + f_pad_y)
+
+            # 若四邊壓到黑線，自動在原頁上往外延伸救回完整圖形
+            exp_rect = expand_if_touching_ink(page_img, (f_left, f_top, f_right, f_bottom))
+            return page_img.crop(exp_rect)
     except Exception as e:
         print(f"    二次精修失敗，改用粗切圖：{e}")
-        return coarse_img
+
+    return coarse_img
+
 
 def pixel_refine_crop(img: Image.Image, margin_px: int = 12) -> Image.Image:
     # 轉成灰階並二值化（黑線/文字變 255，白底變 0）
@@ -282,6 +387,41 @@ def pixel_refine_crop(img: Image.Image, margin_px: int = 12) -> Image.Image:
             # 若高度較扁、與主圖有明顯白帶空隙，且屬於「較寬文字行」或「直接貼齊頂部邊緣」，則視為雜訊切除
             if b_h < main_h * 0.25 and gap >= 6 and (b_w > w * 0.35 or b_start <= 2):
                 clean[b_start:b_end + 1, :] = 0
+    
+    # 3.5 左右白帶偵測：移除最左或最右側被明顯空白隔開的「隔壁選項殘影」（如 → x）
+    col_has_ink = np.sum(clean > 0, axis=0) > 2
+    v_bands = []
+    in_v = False
+    start_x = 0
+    for x_idx, has in enumerate(col_has_ink):
+        if has and not in_v:
+            start_x = x_idx
+            in_v = True
+        elif not has and in_v:
+            v_bands.append((start_x, x_idx - 1))
+            in_v = False
+    if in_v:
+        v_bands.append((start_x, w - 1))
+
+    if len(v_bands) >= 2:
+        main_v_idx = max(range(len(v_bands)), key=lambda idx: v_bands[idx][1] - v_bands[idx][0])
+        main_w = v_bands[main_v_idx][1] - v_bands[main_v_idx][0]
+
+        # 檢查左側孤立殘影
+        for idx in range(main_v_idx):
+            b_start, b_end = v_bands[idx]
+            b_w = b_end - b_start
+            gap = v_bands[idx + 1][0] - b_end
+            if b_w < main_w * 0.25 and gap >= 18 and (b_start <= 6 or gap >= w * 0.08):
+                clean[:, b_start:b_end + 1] = 0
+
+        # 檢查右側孤立殘影
+        for idx in range(main_v_idx + 1, len(v_bands)):
+            b_start, b_end = v_bands[idx]
+            b_w = b_end - b_start
+            gap = b_start - v_bands[idx - 1][1]
+            if b_w < main_w * 0.25 and gap >= 18 and (b_end >= w - 7 or gap >= w * 0.08):
+                clean[:, b_start:b_end + 1] = 0
 
     # 4. 依剩餘有效墨水像素抓出精準外框，四周統一留白 12 像素
     coords = cv2.findNonZero(clean)
@@ -381,10 +521,9 @@ def main():
                     else:
                         fig.section = prev_section
 
-                    # 第一階段粗切（留 5% 緩衝）→ 第二階段 AI 精修
-                    coarse_img = crop_with_padding(page_img, fig.box_2d, COARSE_PADDING_RATIO)
-                    if coarse_img is not None:
-                        fine_img = refine_crop_with_gemini(gemini_client, coarse_img)
+                    # 第一階段粗切 → 第二階段 AI 精修＋碰邊自動外擴 → OpenCV 像素修邊
+                    fine_img = refine_crop_with_gemini(gemini_client, page_img, fig.box_2d)
+                    if fine_img is not None:
                         final_img = pixel_refine_crop(fine_img, margin_px=12)
                         all_crops.append((p_idx, fig, final_img))
 
