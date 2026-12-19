@@ -18,7 +18,7 @@ from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaIoBaseDownload
 
-# ===== 環境變數（沿用既有 Secrets ＋ 新增 DRIVE_ROOT_FOLDER_ID） =====
+# ===== 環境變數（沿用既有 Secrets ＋ DRIVE_ROOT_FOLDER_ID） =====
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"].strip()
 GOOGLE_CLIENT_ID = os.environ["GOOGLE_CLIENT_ID"].strip()
 GOOGLE_CLIENT_SECRET = os.environ["GOOGLE_CLIENT_SECRET"].strip()
@@ -45,7 +45,7 @@ ALREADY_PROCESSED_STATUSES = {
     "完成",
     "已寄送",
 }
-REQUIRED_EXTRA_HEADERS = ["規格化檔名", "狀態", "辨識摘要", "歸檔位置", "錯誤訊息", "原頁數"]
+REQUIRED_EXTRA_HEADERS = ["規格化檔名", "狀態", "答案註記", "辨識摘要", "歸檔位置", "錯誤訊息", "原頁數"]
 
 TW_TZ = timezone(timedelta(hours=8))
 
@@ -60,7 +60,7 @@ class ExamMeta(BaseModel):
     )
     exam_type: Optional[str] = Field(
         default="",
-        description="統一寫成：第1次段考、第2次段考、第3次段考、期中考、期末考、模擬考、週考、小考",
+        description="統一寫成：第1次段考、第2次段考、第3次段考、模擬考、週考、小考",
     )
     grade: Optional[str] = Field(
         default="", description="統一寫成：國1、國2、國3、高1、高2、高3"
@@ -73,8 +73,9 @@ class ExamMeta(BaseModel):
         default="",
         description="學校常用簡稱，例如 新竹高中、建國中學、光華國中；卷面無校名填空字串",
     )
-    paper_type: Optional[str] = Field(
-        default="試題", description="只能填：試題、含答案、含詳解、解答卷"
+    has_answer: bool = Field(
+        default=False,
+        description="卷面是否含有答案、簡答、詳解或解答內容；純試題為 false",
     )
     confidence: Optional[str] = Field(
         default="medium", description="只能填：high、medium、low"
@@ -88,21 +89,47 @@ class ExamMeta(BaseModel):
     )
 
 
+def clean_token(value: Any) -> str:
+    s = str(value or "").strip()
+    s = re.sub(r'[\\/:*?"<>|\r\n\t\s]+', "", s)
+    return s.strip("._")
+
+
+def normalize_exam_type(raw_exam: Any) -> str:
+    s = clean_token(raw_exam)
+    if not s:
+        return ""
+    if any(k in s for k in ("模擬", "週考", "小考", "學測", "分科", "會考")):
+        return s
+    m = re.search(r"第([123一二三])次", s)
+    if m:
+        num = {"一": "1", "二": "2", "三": "3"}.get(m.group(1), m.group(1))
+        return f"第{num}次段考"
+    if any(k in s for k in ("第一次", "1段", "一段")):
+        return "第1次段考"
+    if any(k in s for k in ("第二次", "2段", "二段")):
+        return "第2次段考"
+    if any(k in s for k in ("第三次", "3段", "三段", "期末")):
+        return "第3次段考"
+    if "期中" in s:
+        return "第1次段考"
+    return s
+
+
 # ===== 檔名組裝區（未來想調整命名格式，只改這裡） =====
 def build_standardized_filename(
     meta: ExamMeta, job_id: str
 ) -> Tuple[str, bool, List[str]]:
     """
     回傳：(檔名不含版本尾碼, 是否需要人工確認, 缺漏欄位清單)
-    預設格式：{學年度}-{學期}_{考試別}_{年級}{科目}_{學校}[_{卷別}].pdf
+    預設格式：{學年度}-{學期}_{考試別}_{年級}{科目}_{學校}.pdf（不加解答卷尾碼）
     """
     year = clean_token(meta.academic_year)
     sem = clean_token(meta.semester)
-    exam = clean_token(meta.exam_type)
+    exam = normalize_exam_type(meta.exam_type)
     grade = clean_token(meta.grade)
     subject = clean_token(meta.subject)
     school = clean_token(meta.school)
-    paper_type = clean_token(meta.paper_type) or "試題"
     confidence = clean_token(meta.confidence).lower()
 
     missing: List[str] = []
@@ -125,8 +152,6 @@ def build_standardized_filename(
     school_part = school or "未標校名"
 
     parts = [term_part, exam_part, grade_subj_part, school_part]
-    if paper_type in {"含答案", "含詳解", "解答卷"}:
-        parts.append(paper_type)
 
     if needs_manual:
         tail = job_id.split("_")[-1] if "_" in job_id else job_id[-4:]
@@ -138,12 +163,6 @@ def build_standardized_filename(
         stem = stem[:90].rstrip("._")
 
     return f"{stem}.pdf", needs_manual, missing
-
-
-def clean_token(value: Any) -> str:
-    s = str(value or "").strip()
-    s = re.sub(r'[\\/:*?"<>|\r\n\t\s]+', "", s)
-    return s.strip("._")
 
 
 def now_tw_iso() -> str:
@@ -403,11 +422,11 @@ def analyze_exam_header(
 3. 欄位格式規範：
    - academic_year：民國學年度數字，例如 "114"、"109"。
    - semester：學期數字，"1"（上學期）或 "2"（下學期）。
-   - exam_type：統一寫成 "第1次段考"、"第2次段考"、"第3次段考"、"期中考"、"期末考"、"模擬考"、"週考"、"小考"（將「第一次段考／一段／1段／第一次定期評量」等統一轉為 "第1次段考"，依此類推）。
+   - exam_type：統一寫成 "第1次段考"、"第2次段考"、"第3次段考"、"模擬考"、"週考"、"小考"。規則：第一次期中考／一段／第一次定期評量／未標數字的期中考 → "第1次段考"；第二次期中考／二段／第二次定期評量 → "第2次段考"；第三次定期評量／三段／期末考 → "第3次段考"。
    - grade：統一寫成 "國1"、"國2"、"國3"、"高1"、"高2"、"高3"（七/八/九年級分別轉成 國1/國2/國3）。
    - subject：例如 "數學"、"數A"、"數B"、"數甲"、"數乙"、"國文"、"英文"、"物理"、"化學"、"生物"、"地科"、"歷史"、"地理"、"公民"、"自然"、"社會"（明確標示數A/數B/數甲/數乙才填，否則填 "數學"）。
    - school：學校常用簡稱，例如「國立新竹高級中學」填 "新竹高中"、「臺北市立建國高級中學」填 "建國中學"、「新竹市立光華國民中學」填 "光華國中"。卷面無校名則填 ""。
-   - paper_type：只能填 "試題"、"含答案"、"含詳解"、"解答卷" 其中之一（一般試卷填 "試題"）。
+   - has_answer：只要卷面含有答案、簡答、詳解或解答內容就填 true；純粹空白試題填 false。
    - confidence：只能填 "high"、"medium"、"low"。
    - needs_second_page：若第 1 頁像是封面、空白、模糊或缺少抬頭（學期/考別/學校/科目），請設為 true。
    - note：簡短說明判斷依據或疑慮（30 字內）。
@@ -442,13 +461,14 @@ def analyze_exam_header(
 
 
 def summarize_result(
-    meta: ExamMeta, missing: List[str], version_bumped: bool, pages_used: int
+    meta: ExamMeta, paper_note: str, missing: List[str], version_bumped: bool, pages_used: int
 ) -> str:
     bits = [
         f"信心={clean_token(meta.confidence) or '-'}",
-        f"卷別={clean_token(meta.paper_type) or '試題'}",
         f"讀頁={pages_used}",
     ]
+    if paper_note:
+        bits.append(paper_note)
     if missing:
         bits.append(f"缺={','.join(missing)}")
     if version_bumped:
@@ -466,12 +486,12 @@ def append_github_summary(results: List[Dict[str, str]]) -> None:
     lines = [
         f"## 001 檔名規格化執行結果 — {mode_text}",
         "",
-        "| Job_ID | 原檔名 | 規格化檔名 | 狀態 | 歸檔位置 | 摘要／訊息 |",
-        "| :--- | :--- | :--- | :--- | :--- | :--- |",
+        "| Job_ID | 原檔名 | 規格化檔名 | 答案註記 | 狀態 | 歸檔位置 | 摘要／訊息 |",
+        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
     ]
     for r in results:
         lines.append(
-            f"| `{r['job_id']}` | {r['orig_name']} | `{r['new_name']}` | {r['status']} | {r['folder']} | {r['note']} |"
+            f"| `{r['job_id']}` | {r['orig_name']} | `{r['new_name']}` | {r['answer_note']} | {r['status']} | {r['folder']} | {r['note']} |"
         )
     with open(summary_path, "a", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
@@ -540,7 +560,7 @@ def main() -> int:
             msg = "缺少 原檔Drive_ID"
             update_row_cells(sheets, header_map, row_num, {"狀態": "規格化失敗", "錯誤訊息": msg})
             summary_rows.append({
-                "job_id": job_id, "orig_name": orig_name, "new_name": "",
+                "job_id": job_id, "orig_name": orig_name, "new_name": "", "answer_note": "",
                 "status": "規格化失敗", "folder": "-", "note": msg,
             })
             continue
@@ -578,7 +598,8 @@ def main() -> int:
                 print(f"  → 重複檔案（同 {ref['job_id']}），歸檔至 {SUBFOLDER_DUPLICATE}")
                 summary_rows.append({
                     "job_id": job_id, "orig_name": orig_name, "new_name": ref["std_name"],
-                    "status": "重複_同MD5", "folder": SUBFOLDER_DUPLICATE, "note": f"同 {ref['job_id']}",
+                    "answer_note": "", "status": "重複_同MD5",
+                    "folder": SUBFOLDER_DUPLICATE, "note": f"同 {ref['job_id']}",
                 })
                 continue
 
@@ -599,6 +620,9 @@ def main() -> int:
                 meta = analyze_exam_header(gemini_client, imgs_p12, orig_name)
                 pages_used = 2
 
+            meta.exam_type = normalize_exam_type(meta.exam_type)
+            paper_note = "附答案" if meta.has_answer else ""
+
             base_name, needs_manual, missing = build_standardized_filename(meta, job_id)
 
             if needs_manual:
@@ -614,13 +638,14 @@ def main() -> int:
                 existing_ok_names.add(final_name)
                 status_text = "已規格化"
 
-            summary_note = summarize_result(meta, missing, bumped, pages_used)
+            summary_note = summarize_result(meta, paper_note, missing, bumped, pages_used)
 
             if not DRY_RUN:
                 norm_info = {
                     "normalizedAt": now_tw_iso(),
                     "status": status_text,
                     "normalizedName": final_name,
+                    "answerNote": paper_note,
                     "archiveFolder": folder_label,
                     "versionedFrom": base_name if bumped else "",
                     "pagesUsedForOCR": pages_used,
@@ -631,6 +656,7 @@ def main() -> int:
                 sheet_updates: Dict[str, Any] = {
                     "規格化檔名": final_name,
                     "狀態": status_text,
+                    "答案註記": paper_note,
                     "辨識摘要": summary_note,
                     "歸檔位置": folder_label,
                     "錯誤訊息": "",
@@ -642,10 +668,12 @@ def main() -> int:
             if actual_md5:
                 seen_md5[actual_md5] = {"job_id": job_id, "std_name": final_name}
 
-            print(f"  → {status_text}：{final_name}（{folder_label}）｜{summary_note}")
+            tag = f"{paper_note}｜{folder_label}" if paper_note else folder_label
+            print(f"  → {status_text}：{final_name}（{tag}）｜{summary_note}")
             summary_rows.append({
                 "job_id": job_id, "orig_name": orig_name, "new_name": final_name,
-                "status": status_text, "folder": folder_label, "note": summary_note,
+                "answer_note": paper_note, "status": status_text,
+                "folder": folder_label, "note": summary_note,
             })
 
             time.sleep(2)
@@ -656,7 +684,7 @@ def main() -> int:
             print(f"  [失敗] {msg}")
             update_row_cells(sheets, header_map, row_num, {"狀態": "規格化失敗", "錯誤訊息": msg[:300]})
             summary_rows.append({
-                "job_id": job_id, "orig_name": orig_name, "new_name": "",
+                "job_id": job_id, "orig_name": orig_name, "new_name": "", "answer_note": "",
                 "status": "規格化失敗", "folder": "-", "note": msg[:120],
             })
         except Exception as exc:
@@ -665,7 +693,7 @@ def main() -> int:
             print(f"  [失敗] {msg}")
             update_row_cells(sheets, header_map, row_num, {"狀態": "規格化失敗", "錯誤訊息": msg[:300]})
             summary_rows.append({
-                "job_id": job_id, "orig_name": orig_name, "new_name": "",
+                "job_id": job_id, "orig_name": orig_name, "new_name": "", "answer_note": "",
                 "status": "規格化失敗", "folder": "-", "note": msg[:120],
             })
 
