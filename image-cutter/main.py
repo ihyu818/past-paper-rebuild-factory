@@ -33,18 +33,21 @@ if os.environ.get("GITHUB_SERVER_URL") and os.environ.get("GITHUB_REPOSITORY") a
 
 TW_TZ = timezone(timedelta(hours=8))
 GEMINI_MODEL = "gemini-3.5-flash-lite"
-PADDING_RATIO = 0.02  # 裁切四邊外擴 2%，避免切到頂點字母或座標軸箭頭
+PADDING_RATIO = 0.003  # 裁切四邊外擴 0.3%，避免切到頂點字母或座標軸箭頭
 
 
 # ===== Gemini Structured Output Schema =====
 class FigureItem(BaseModel):
+    section_num: Optional[str] = Field(default="", description="大題題號的阿拉伯數字，例如：1、2、3（若原卷為一、二、三請轉為 1、2、3；無大題編號請留空）")
     section: str = Field(description="大題名稱簡稱，例如：單選、多選、選填、填充、計算、混合。若無法判斷請填「未分類」")
     question_num: str = Field(description="題號數字，例如：1、2、12。若為大題共用題組圖可填題組範圍如 1-3")
     sub_question: Optional[str] = Field(default="", description="小題編號，例如 1、2 或 a、b；若無小題請留空字串")
+    option: Optional[str] = Field(default="", description="若此圖為選項附圖，填入選項編號（如 1、2 或 A、B，不含括號）；若為題幹附圖請留空字串")
     box_2d: List[int] = Field(description="圖片邊界框座標 [ymin, xmin, ymax, xmax]，範圍 0 到 1000")
 
 
 class PageAnalysis(BaseModel):
+    last_section_num: Optional[str] = Field(default="", description="本頁最後出現的大題題號（阿拉伯數字，供下一頁延續上下文）")
     last_section: str = Field(description="本頁最後出現的大題名稱簡稱（供下一頁延續上下文）")
     figures: List[FigureItem] = Field(default_factory=list, description="本頁偵測到的所有題目附圖清單")
 
@@ -135,14 +138,17 @@ def render_pages(file_bytes: bytes, mime_type: str, filename: str) -> List[Image
         return [Image.open(io.BytesIO(file_bytes)).convert("RGB")]
 
 
-def analyze_page_with_gemini(client: genai.Client, img: Image.Image, prev_section: str) -> PageAnalysis:
-    prompt = f"""你是專業的台灣高中考卷圖片擷取助手。請檢視這張考卷頁面，找出所有「題目附圖」（包含幾何圖形、函數圖形、統計圖表、示意圖、表格圖等）。
+def analyze_page_with_gemini(
+    client: genai.Client, img: Image.Image, prev_section_num: str, prev_section: str
+) -> PageAnalysis:
+    prompt = f"""你是專業的台灣高中考卷圖片擷取助手。請檢視這張考卷頁面，找出所有「題幹附圖」與「選項附圖」（包含幾何圖形、函數圖形、統計圖表、示意圖、表格圖等）。
 
 規則：
-1. 只框選題目中的附圖，略過純文字、頁首頁尾、考卷標題、浮水印、裝訂線與空白作答格。
-2. 框選座標 box_2d 為 [ymin, xmin, ymax, xmax]（0~1000 正規化座標），請完整包覆圖形旁的頂點字母（如 A, B, C）、角度標記與座標軸箭頭。
-3. 上一頁最後的大題為：「{prev_section}」。若本頁開頭沒有新的大題標題，請沿用此大題名稱。
-4. 若本頁完全沒有任何題目附圖，figures 請回傳空陣列 []。
+1. 【選項附圖拆開框選】：如果題目的選項本身是圖形（例如 (1)~(5) 或 (A)~(E) 各有一張圖），必須將「每一個選項」各自獨立框選成一筆資料，並在 option 欄位填入該選項編號（如 1、2 或 A、B，不含括號），絕對不可把多個選項框在同一張圖裡。若是題幹附圖，option 請留空字串。
+2. 【嚴格排除雜訊】：只框選純圖形與其附屬標記（頂點字母如 A, B, C、座標如 (4,0)、角度符號、座標軸箭頭），嚴格排除圖形上方或下方的題幹說明文字、備註（如「註：...」）、水平分隔線、頁首頁尾、浮水印與空白作答格。
+3. 【座標格式】：box_2d 為 [ymin, xmin, ymax, xmax]（0~1000 正規化座標），邊界請緊貼圖形與頂點字母。
+4. 【大題延續】：上一頁最後的大題為「第 {prev_section_num or '無'} 大題：{prev_section}」。若本頁開頭沒有新的大題標題，請沿用此大題題號與名稱；大題題號請統一轉成阿拉伯數字（例如「一、單選題」→ section_num="1", section="單選"）。
+5. 【無圖處理】：若本頁完全沒有任何題幹或選項附圖，figures 請回傳空陣列 []。
 """
     response = client.models.generate_content(
         model=GEMINI_MODEL,
@@ -238,11 +244,16 @@ def main():
             pages = render_pages(file_bytes, mime_type, real_name)
             total_pages = len(pages)
 
+            prev_section_num = ""
             prev_section = "未分類"
             all_crops = []  # (page_num, fig, cropped_img)
             for p_idx, page_img in enumerate(pages, start=1):
                 print(f"  分析第 {p_idx}/{total_pages} 頁...")
-                analysis = analyze_page_with_gemini(gemini_client, page_img, prev_section)
+                analysis = analyze_page_with_gemini(
+                    gemini_client, page_img, prev_section_num, prev_section
+                )
+                if analysis.last_section_num:
+                    prev_section_num = analysis.last_section_num
                 if analysis.last_section:
                     prev_section = analysis.last_section
 
@@ -269,24 +280,33 @@ def main():
             detail_rows = []
 
             for p_idx, fig, cropped in all_crops:
+                sec_num = sanitize_name(fig.section_num)
                 sec = sanitize_name(fig.section) or "未分類"
                 qnum = format_qnum(fig.question_num)
                 sub = sanitize_name(fig.sub_question)
+                opt = sanitize_name(fig.option).strip("()（）")
 
-                base_key = f"{sec}_{qnum}_{sub}" if sub else f"{sec}_{qnum}"
+                # 組裝檔名：例如 1單選Q03(2).png、3計算Q02-1.png
+                base_key = f"{sec_num}{sec}Q{qnum}"
+                if sub:
+                    base_key += f"-{sub}"
+                if opt:
+                    base_key += f"({opt})"
+
                 name_counter[base_key] = name_counter.get(base_key, 0) + 1
                 seq = name_counter[base_key]
 
                 out_filename = f"{base_key}.png" if seq == 1 else f"{base_key}_{seq}.png"
                 img_link = upload_png(drive, cropped, out_filename, out_folder_id)
 
+                sub_display = f"{sub}({opt})" if (sub and opt) else (f"({opt})" if opt else sub)
                 detail_rows.append([
                     now_str(),
                     real_name,
                     p_idx,
-                    sec,
-                    qnum,
-                    sub,
+                    f"{sec_num}{sec}",
+                    f"Q{qnum}",
+                    sub_display,
                     out_filename,
                     json.dumps(fig.box_2d),
                     f'=HYPERLINK("{img_link}", "開啟圖片")' if img_link else "",
