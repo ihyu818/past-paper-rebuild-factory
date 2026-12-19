@@ -32,7 +32,7 @@ if os.environ.get("GITHUB_SERVER_URL") and os.environ.get("GITHUB_REPOSITORY") a
     GITHUB_RUN_URL = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
 
 TW_TZ = timezone(timedelta(hours=8))
-GEMINI_MODEL = "gemini-2.5-flash"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
 PADDING_RATIO = 0.02  # 裁切四邊外擴 2%，避免切到頂點字母或座標軸箭頭
 
 
