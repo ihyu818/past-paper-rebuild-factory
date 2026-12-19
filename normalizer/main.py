@@ -627,6 +627,7 @@ def main() -> int:
         file_id = cell_val(row, header_map, "原檔Drive_ID")
         orig_pages_str = cell_val(row, header_map, "原頁數")
         md5 = cell_val(row, header_map, "原檔MD5").lower()
+        upload_time_str = cell_val(row, header_map, "上傳時間")
 
         print(f"\n[{idx}/{len(targets)}] 處理 {job_id}（{orig_name}）")
         if not file_id:
@@ -646,6 +647,11 @@ def main() -> int:
                 supportsAllDrives=True,
             ).execute()
             actual_md5 = md5 or str(file_meta.get("md5Checksum", "")).lower()
+            upload_ts = extract_upload_timestamp(
+                job_id,
+                upload_time_cell=upload_time_str,
+                file_desc=file_meta.get("description", ""),
+            )
 
             # 跨人 MD5 去重
             if actual_md5 and actual_md5 in seen_md5:
@@ -687,7 +693,7 @@ def main() -> int:
             pages_used = 1
 
             # 若第 1 頁資訊不足且有第 2 頁，補送第 1～2 頁重新辨識
-            _, draft_manual, _ = build_standardized_filename(meta, job_id)
+            _, draft_manual, _ = build_standardized_filename(meta, job_id, upload_ts)
             if total_pages >= 2 and (meta.needs_second_page or draft_manual):
                 print("  → 第 1 頁資訊不足，補送第 1～2 頁重新辨識…")
                 _, imgs_p12 = render_pdf_pages_pil(pdf_bytes, [0, 1], dpi=180)
@@ -698,7 +704,8 @@ def main() -> int:
             meta.subject = normalize_subject(meta.subject)
             paper_note = "附答案" if meta.has_answer else ""
 
-            base_name, needs_manual, missing = build_standardized_filename(meta, job_id)
+            base_name, needs_manual, missing = build_standardized_filename(meta, job_id, upload_ts)
+
 
             if needs_manual:
                 target_folder_id = manual_folder_id
