@@ -60,7 +60,13 @@
   - 清單中的每個檔名應精準對應至所屬題目，避免放錯題或重複引用。
 
 4. 幾何符號與數學環境：
-  - 所有的幾何頂點（如 $ABCD$）、幾何圖形名稱、線段（如 $\overline{AB}$）、角度（如 $\angle A$）以及題目中的數字，皆須使用 $ 包裹。直線 $\overleftrightarrow{AB}$ 一律使用 \lin{AB}，射線 $\overrightarrow{AB}$ 使用 \ray{AB}，線段使用 \overline{AB} 或 \seg{AB}，圓弧使用 \ark{AB}。
+  - 所有的幾何頂點（如 $ABCD$）、幾何圖形名稱、線段（如 $\overline{AB}$）、角度（如 $\angle A$）以及題目中的數字，皆須使用 $ 包裹。
+  - 【仔細區分上方記號（切勿一律預設為線段 `\overline{}`）】：掃描檔中橫線兩端的箭頭常非常細小不明顯，請務必放大檢視橫線兩端是否有微小尖角或加粗，再對應下列指令：
+    * 兩端都有箭頭（直線 $\overleftrightarrow{AB}$）：`\lin{AB}`
+    * 僅右端有完整箭頭（射線 $\overrightarrow{AB}$）：`\ray{AB}`
+    * 僅右端有單邊半箭頭（向量）：雙字母 `\vs{AB}`、單字母 `\sv{a}`
+    * 兩端無箭頭、水平直線（線段 $\overline{AB}$）：`\overline{AB}` 或 `\seg{AB}`
+    * 兩端無箭頭、向上彎曲弧線（圓弧）：`\ark{AB}`
   - 三角形統一使用 \triangle；平行符號使用 \sslash；函數名稱用 \sin, \cos, \tan, \log 等。
   - 向量符號：雙字母向量（如 AB）一律使用 \vs{AB}；單一字母向量（如 a、u、v）一律使用 \sv{a}；**嚴禁**使用 \vv{} 或 \vec{}（本前導檔未定義 \vv{}）。
   - 分數或較大算式外面的括號要用 \left( \right)，其他大一點的符號如果有必要也用這種括號。
