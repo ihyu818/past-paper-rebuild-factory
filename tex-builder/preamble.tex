@@ -1,0 +1,158 @@
+%%%%% 版面與字型設定 %%%%%
+\documentclass[nofonts,12pt]{ctexart}
+\pagestyle{plain} % 不要頁碼可改為 {empty}
+\usepackage[margin=1.5cm,a4paper]{geometry}
+
+\setmainfont{Caladea}
+\setCJKmainfont[
+  BoldFont={cwTeXHeiBold},
+  ItalicFont={cwTeXKai}
+]{cwTeXMing}
+\setCJKsansfont{cwTeXHei}
+\setCJKmonofont{cwTeXYen}
+
+%%%%% 基礎套件載入 %%%%%
+\usepackage{xcolor}
+\usepackage{etoolbox} % for \ifblank \robustify %%選填圈圈
+\usepackage{comment}
+\usepackage{setspace}
+\usepackage{graphicx}
+\graphicspath{{figs/}}
+\usepackage{textpos}
+\usepackage{varwidth}
+\usepackage{adjustbox}
+\usepackage{tabularx}
+\usepackage{diagbox}
+\usepackage{multirow}
+\usepackage{multicol}
+\providecommand{\multirowsetup}{\centering}
+
+%%%%% 數學與符號套件 %%%%%
+\usepackage{amsmath,amsthm,amssymb}
+\usepackage{mathrsfs}
+\usepackage{latexsym}
+\usepackage{wasysym}
+\usepackage{stmaryrd} % \sslash 斜平行符號
+\usepackage{yhmath}   % \wideparen 上弧
+\usepackage{polynom}  % 多項式長除法
+\everymath{\displaystyle}
+
+%%%%% 繪圖套件 (TikZ) %%%%%
+\usepackage{tikz,pgfplots}
+\usetikzlibrary{arrows.meta,calc,angles,quotes,patterns,patterns.meta,intersections,positioning}
+\pgfplotsset{compat=1.18}
+\usepackage{tkz-euclide}
+
+%%%%% 常用數學巨集 %%%%%
+\newcommand{\wfrac}[2]{\frac{\;#1\;}{\;#2\;}}
+\newcommand\N{\mathbb{N}}
+\newcommand\Z{\mathbb{Z}}
+\newcommand\Q{\mathbb{Q}}
+\newcommand\R{\mathbb{R}}
+\newcommand\C{\mathbb{C}}
+\newcommand{\Var}{\mathrm{Var}}
+\newcommand{\Mod}[1]{\ (\mathrm{mod}\ #1)}
+\newcommand\cc{^{\circ}}
+\newcommand\ol{\overline}
+\newcommand\ul{\underline}
+\def\uul#1{\underline{\underline{#1}}}
+\def\ansul#1{\underline{\;\;\;\hspace{#1cm}\;\;\;}}
+
+% 幾何線段、射線、直線、向量、圓弧自訂巨集
+\tikzset{
+  garrow/.tip={Straight Barb[length=2.4pt, width=3.2pt, line cap=round]},
+  harpoon/.tip={Straight Barb[left, length=2.6pt, width=3.2pt, line cap=round]}
+}
+\newcommand{\seg}[1]{%
+  \tikz[baseline=(text.base)]{
+    \node[inner sep=0pt, outer sep=0pt] (text) {$#1$};
+    \draw[line width=0.52pt, line cap=round]
+      ([yshift=2.4pt, xshift=1.2pt]text.north west) -- ([yshift=2.4pt, xshift=0.5pt]text.north east);
+  }%
+}
+\newcommand{\ray}[1]{%
+  \tikz[baseline=(text.base)]{
+    \node[inner sep=0pt, outer sep=0pt] (text) {$#1$};
+    \draw[line width=0.52pt, line cap=round, -garrow]
+      ([yshift=2.4pt, xshift=1.2pt]text.north west) -- ([yshift=2.4pt, xshift=1.6pt]text.north east);
+  }%
+}
+\newcommand{\lin}[1]{%
+  \tikz[baseline=(text.base)]{
+    \node[inner sep=0pt, outer sep=0pt] (text) {$#1$};
+    \draw[line width=0.52pt, line cap=round, garrow-garrow]
+      ([yshift=2.4pt, xshift=-0.4pt]text.north west) -- ([yshift=2.4pt, xshift=1.6pt]text.north east);
+  }%
+}
+\newcommand{\vs}[1]{% （上半矢箭頭，適用雙字母如 AB）
+  \tikz[baseline=(text.base)]{
+    \node[inner sep=0pt, outer sep=0pt] (text) {$#1$};
+    \draw[line width=0.52pt, line cap=round, -harpoon]
+      ([yshift=2.4pt, xshift=1.2pt]text.north west) -- ([yshift=2.4pt, xshift=1.6pt]text.north east);
+  }%
+}
+\newcommand{\sv}[1]{% （針對單一字母微調長度與重心，避免箭頭過短）
+  \tikz[baseline=(text.base)]{
+    \node[inner sep=0pt, outer sep=0pt] (text) {$#1$};
+    \draw[line width=0.52pt, line cap=round, -harpoon]
+      ([yshift=2.2pt, xshift=0.2pt]text.north west) -- ([yshift=2.2pt, xshift=1.5pt]text.north east);
+  }%
+}
+\newcommand{\ark}[1]{%
+  \tikz[baseline=(text.base)]{
+    \node[inner sep=0pt, outer sep=0pt] (text) {$#1$};
+    \draw[line width=0.52pt, line cap=round]
+      ([yshift=1.6pt, xshift=1.2pt]text.north west) to[bend left=22] ([yshift=1.6pt, xshift=0.5pt]text.north east);
+  }%
+}
+
+%%%%% 證明與詳解環境 %%%%%
+\providecommand{\proofname}{\noindent\bf 證明}
+\newcommand{\toproof}{\providecommand{\proofname}{\noindent\bf 證明}}
+\newcommand{\tosolution}{\providecommand{\proofname}{\noindent\bf 解}}
+\providecommand{\qedsymbol}{$\blacksquare$}
+
+%%%%% 1. 題號與選填計數器 %%%%%
+\newcounter{qnum}       % 主題號（供 \q 與舊式選填 \nc 共用）
+\newcounter{snum}[qnum] % 子空格編號（綁定 qnum，每次跳題號時自動歸零）
+\newcommand{\q}{\item[\stepcounter{qnum}\arabic{qnum}.]}
+\newcommand{\qstart}[1]{\setcounter{qnum}{#1}\addtocounter{qnum}{-1}} % 指定下一題從 #1 開始
+
+%%%%% 2. 選填圈圈樣式與指令 %%%%%
+\newcommand{\circled}[2][]{%
+  \tikz[baseline=(char.base)]{%
+    \node[shape=circle, draw, inner sep=1.2pt] (char) {\phantom{\ifblank{#1}{#2}{#1}}};%
+    \node at (char.center) {\makebox[0pt][c]{#2}};%
+  }%
+}
+\robustify{\circled}
+
+\newcommand{\nc}{\stepcounter{qnum}\circled[00]{\arabic{qnum}}}          % 舊式順編圈圈（如 ⑬、⑭）
+\newcommand{\dc}{\stepcounter{snum}\circled{\arabic{qnum}-\arabic{snum}}} % 新式帶槓圈圈（如 18-1、18-2）
+
+%%%%% 3. 舊指令相容別名（確保舊考卷檔案仍可正常編譯） %%%%%
+\newcommand{\reqno}{\qstart{1}}
+\let\nd\dc
+
+%%%%% 選項排版指令（改用 \linewidth 確保左文右圖時不溢出） %%%%%
+% 一列 1 選項 (5選項版)
+\newcommand{\opone}[6][0.88]{%
+  \par\smallskip\noindent
+  \begin{tabular}{p{0.0261\linewidth}p{#1\linewidth}}
+  (1)& #2 \\ (2)& #3 \\ (3)& #4 \\ (4)& #5 \\ (5)& #6
+  \end{tabular}\par
+}
+% 一列 1 選項 (4選項版)
+\newcommand{\oponef}[5][0.88]{%
+  \par\smallskip\noindent
+  \begin{tabular}{p{0.0261\linewidth}p{#1\linewidth}}
+  (1)& #2 \\ (2)& #3 \\ (3)& #4 \\ (4)& #5
+  \end{tabular}\par
+}
+
+%%%%% 調整行距 %%%%%
+\begin{spacing}{1.7}
+\end{spacing}
+\renewcommand\arraystretch{1.7} % 改變選項行距
+
+\begin{document}
