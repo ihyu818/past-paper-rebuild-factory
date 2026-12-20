@@ -224,7 +224,7 @@ def render_exam_pages(exam_path: Path, mime_type: str, pages_dir: Path) -> list[
         if not raw_head.startswith(b"%PDF-"):
             raise RuntimeError(f"下載的原檔不是合法 PDF（檔頭：{raw_head!r}）。")
         res = subprocess.run(
-            ["pdftoppm", "-png", "-r", "150", str(exam_path), str(pages_dir / "page")],
+            ["pdftoppm", "-png", "-r", "250", str(exam_path), str(pages_dir / "page")],
             capture_output=True,
             text=True,
         )
