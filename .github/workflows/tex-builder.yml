@@ -1,0 +1,103 @@
+name: 003 Build Exam TeX and PDF
+
+on:
+  workflow_dispatch:
+    inputs:
+      exam_name:
+        description: '指定 02_已提取圖片 的考卷資料夾名（留空則自動選最新一份，例如 100-2_第1次段考_高2數_松山高中）'
+        required: false
+        default: ''
+      gemini_model:
+        description: '覆蓋預設 Gemini 模型順序（逗號分隔，選填）'
+        required: false
+        default: ''
+
+jobs:
+  build_tex_pdf:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install poppler-utils
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq poppler-utils
+
+      - name: Generate TeX and download figures
+        id: build_tex
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+          FOLDER_ID_OUTPUT: ${{ secrets.FOLDER_ID_OUTPUT }}
+          FOLDER_ID_PROCESSED: ${{ secrets.FOLDER_ID_PROCESSED }}
+          EXAM_NAME: ${{ github.event.inputs.exam_name }}
+          GEMINI_MODEL: ${{ github.event.inputs.gemini_model }}
+          OUTPUT_DIR: output
+        run: python3 tex-builder/main.py
+
+      - name: Download cwTeX fonts and prepare TeX
+        env:
+          TEX_PATH: ${{ steps.build_tex.outputs.tex_path }}
+        run: |
+          # 先備份原始 .tex（保留 cwTeX 原字型名稱，方便下載後直接放進 Overleaf）
+          cp "$TEX_PATH" /tmp/clean.tex
+
+          git clone --depth 1 https://github.com/l10n-tw/cwtex-q-fonts-TTFs.git /tmp/cwtex
+          mkdir -p fonts
+          find /tmp/cwtex -name "*.ttf" ! -name "*ZH*" -exec cp {} fonts/ \;
+
+          sed -i \
+            -e 's/cwTeXHeiBold/cwTeX Q Hei/g' \
+            -e 's/cwTeXMing/cwTeX Q Ming/g' \
+            -e 's/cwTeXKai/cwTeX Q Kai/g' \
+            -e 's/cwTeXHei/cwTeX Q Hei/g' \
+            -e 's/cwTeXYen/cwTeX Q Yuan/g' \
+            -e 's/cwTeXFangsong/cwTeX Q Fangsong/g' \
+            "$TEX_PATH"
+
+      - name: Compile PDF with XeLaTeX
+        id: compile_pdf
+        uses: xu-cheng/latex-action@v3
+        with:
+          working_directory: output
+          root_file: ${{ steps.build_tex.outputs.safe_stem }}.tex
+          compiler: xelatex
+          args: -xelatex -interaction=nonstopmode -halt-on-error -file-line-error
+          pre_compile: |
+            mkdir -p /usr/share/fonts/cwtex
+            cp ../fonts/*.ttf /usr/share/fonts/cwtex/ 2>/dev/null || cp fonts/*.ttf /usr/share/fonts/cwtex/
+            fc-cache -fv
+
+      - name: Prepare artifact bundle
+        if: always() && steps.build_tex.outcome == 'success'
+        env:
+          SAFE_STEM: ${{ steps.build_tex.outputs.safe_stem }}
+          COMPILE_OUTCOME: ${{ steps.compile_pdf.outcome }}
+        run: |
+          rm -rf artifact
+          mkdir -p artifact
+          if [ -f /tmp/clean.tex ]; then
+            cp /tmp/clean.tex "artifact/${SAFE_STEM}.tex"
+          fi
+          if [ -f "output/${SAFE_STEM}.pdf" ]; then
+            cp "output/${SAFE_STEM}.pdf" "artifact/${SAFE_STEM}.pdf"
+          fi
+          if [ -f "output/build_report.txt" ]; then
+            cp "output/build_report.txt" "artifact/build_report.txt"
+          fi
+          if [ -d "output/figs" ]; then
+            cp -r "output/figs" "artifact/figs"
+          fi
+          if [ "$COMPILE_OUTCOME" != "success" ] && [ -f "output/${SAFE_STEM}.log" ]; then
+            cp "output/${SAFE_STEM}.log" "artifact/${SAFE_STEM}.log"
+          fi
+
+      - name: Upload build artifact (7-day retention)
+        if: always() && steps.build_tex.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tex-builder-run-${{ github.run_number }}
+          path: artifact/
+          retention-days: 7
+          if-no-files-found: warn
