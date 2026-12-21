@@ -143,39 +143,41 @@
 \let\nd\dc
 
 %%%%% 選項排版指令（改用 \linewidth 確保左文右圖時不溢出） %%%%%
+% 統一設定「編號 (1)」與「選項內容」的間距（想調寬調窄只改這一行，直排橫排同步）
+\newcommand{\opsep}{0.5em}
+
 % 一列 1 選項 (5選項版)
 \newcommand{\opone}[6][0.88]{%
   \par\smallskip\noindent
-  \begin{tabular}{p{0.0261\linewidth}p{#1\linewidth}}
+  \begin{tabular}{l@{\hspace{\opsep}}p{#1\linewidth}}
   (1)& #2 \\ (2)& #3 \\ (3)& #4 \\ (4)& #5 \\ (5)& #6
   \end{tabular}\par
 }
 % 一列 1 選項 (4選項版)
 \newcommand{\oponef}[5][0.88]{%
   \par\smallskip\noindent
-  \begin{tabular}{p{0.0261\linewidth}p{#1\linewidth}}
+  \begin{tabular}{l@{\hspace{\opsep}}p{#1\linewidth}}
   (1)& #2 \\ (2)& #3 \\ (3)& #4 \\ (4)& #5
   \end{tabular}\par
 }
-
 % 精簡橫排（適用於行列式、矩陣或短算式；寬度超過時自動換行）
 \newcommand{\oprow}[5]{%
   \par\medskip
-  {\raggedright\noindent\lineskip=8pt
-  \mbox{(1)\,#1}\hspace{0.6em}%
-  \mbox{(2)\,#2}\hspace{0.6em}%
-  \mbox{(3)\,#3}\hspace{0.6em}%
-  \mbox{(4)\,#4}\hspace{0.6em}%
-  \mbox{(5)\,#5}\par}%
+  {\raggedright\leftskip=\tabcolsep\noindent\lineskip=8pt
+  \mbox{(1)\hspace{\opsep}#1}\hspace{0.6em}%
+  \mbox{(2)\hspace{\opsep}#2}\hspace{0.6em}%
+  \mbox{(3)\hspace{\opsep}#3}\hspace{0.6em}%
+  \mbox{(4)\hspace{\opsep}#4}\hspace{0.6em}%
+  \mbox{(5)\hspace{\opsep}#5}\par}%
   \smallskip
 }
 \newcommand{\oprowf}[4]{%
   \par\medskip
-  {\raggedright\noindent\lineskip=8pt
-  \mbox{(1)\,#1}\hspace{0.6em}%
-  \mbox{(2)\,#2}\hspace{0.6em}%
-  \mbox{(3)\,#3}\hspace{0.6em}%
-  \mbox{(4)\,#4}\par}%
+  {\raggedright\leftskip=\tabcolsep\noindent\lineskip=8pt
+  \mbox{(1)\hspace{\opsep}#1}\hspace{0.6em}%
+  \mbox{(2)\hspace{\opsep}#2}\hspace{0.6em}%
+  \mbox{(3)\hspace{\opsep}#3}\hspace{0.6em}%
+  \mbox{(4)\hspace{\opsep}#4}\par}%
   \smallskip
 }
 
