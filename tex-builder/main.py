@@ -354,6 +354,16 @@ def sanitize_and_validate_body(raw_text: str, fig_names: list[str]) -> tuple[str
         code = re.sub(r"\\vv\{\s*([A-Za-z])\s*\}", r"\\sv{\1}", code)
         code = re.sub(r"\\vv\{([^{}]+)\}", r"\\vs{\1}", code)
 
+    # 防呆：將 \vec{} 轉為前導檔定義的 \sv{} / \vs{}
+    if r"\vec{" in code:
+        warnings.append("偵測到 \\vec{}，已自動轉為 \\sv{}／\\vs{}。")
+        code = re.sub(r"\\vec\{\s*([A-Za-z])\s*\}", r"\\sv{\1}", code)
+        code = re.sub(r"\\vec\{([^{}]+)\}", r"\\vs{\1}", code)
+
+    # \overrightarrow{} 可能是向量也可能是射線，先記進報告提醒，避免誤改
+    if r"\overrightarrow{" in code:
+        warnings.append("偵測到 \\overrightarrow{}，請確認是否為向量（應改 \\vs{}）或射線（應改 \\ray{}）。")
+
     # 沿用既有防呆規則
     code = re.sub(r"(\\q[ \t]+)\d+[.．、][ \t]*", r"\1", code)
     code = code.replace("多重選擇題", "多選題")
