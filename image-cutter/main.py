@@ -474,8 +474,10 @@ def pixel_refine_crop(img: Image.Image, margin_px: int = 12) -> Image.Image:
             mask_i = (labels2 == i).astype(np.uint8) * 255
             _erase_mask_safe(out_arr, clean, mask_i, white)
 
-    # 3. 上方白帶偵測：只移除被空白隔開的「寬文字帶」（窄小貼頂字母交給判斷 AI）
-    row_has_ink = np.sum(clean > 0, axis=1) > 2
+    # 3. 上方白帶偵測：
+    #    (3a) 由主圖往上找大白帶，整組清掉「上方鄰圖殘片＋附近孤立符號」（如彗星圖上方的平行六面體底邊）
+    #    (3b) 清除剩餘單一頂部「寬文字帶」（如殘留題幹）
+    row_has_ink = np.sum(clean > 0, axis=1) > 0
     bands = []
     in_band = False
     start_y = 0
@@ -492,8 +494,25 @@ def pixel_refine_crop(img: Image.Image, margin_px: int = 12) -> Image.Image:
     if len(bands) >= 2:
         main_idx = max(range(len(bands)), key=lambda idx: bands[idx][1] - bands[idx][0])
         main_h = bands[main_idx][1] - bands[main_idx][0]
+
+        sep_gap = max(20, int(h * 0.05))
+        for k in range(main_idx, 0, -1):
+            gap_k = bands[k][0] - bands[k - 1][1]
+            if gap_k >= sep_gap:
+                cut_end = bands[k - 1][1]
+                top_start = bands[0][0]
+                cluster_h = cut_end - top_start
+                cols = np.where(np.sum(clean[top_start:cut_end + 1, :] > 0, axis=0) > 0)[0]
+                cluster_w = (cols[-1] - cols[0]) if len(cols) > 0 else 0
+                if cluster_h < main_h * 0.38 and cluster_w > w * 0.30:
+                    clean[:cut_end + 1, :] = 0
+                    out_arr[:cut_end + 1, :] = white
+                    break
+
         for idx in range(main_idx):
             b_start, b_end = bands[idx]
+            if not np.any(clean[b_start:b_end + 1, :] > 0):
+                continue
             b_h = b_end - b_start
             gap = bands[idx + 1][0] - b_end
             cols = np.where(np.sum(clean[b_start:b_end + 1, :] > 0, axis=0) > 0)[0]
@@ -502,8 +521,8 @@ def pixel_refine_crop(img: Image.Image, margin_px: int = 12) -> Image.Image:
                 clean[b_start:b_end + 1, :] = 0
                 out_arr[b_start:b_end + 1, :] = white
 
-    # 3.5 左右白帶偵測：移除最左或最右側被明顯空白隔開的「隔壁選項殘影」
-    col_has_ink = np.sum(clean > 0, axis=0) > 2
+    # 3.5 左右白帶偵測：移除 b_start <= 6 捷徑並拉高間隙門檻，避免誤刪頂點字母（如 P）
+    col_has_ink = np.sum(clean > 0, axis=0) > 0
     v_bands = []
     in_v = False
     start_x = 0
@@ -520,12 +539,13 @@ def pixel_refine_crop(img: Image.Image, margin_px: int = 12) -> Image.Image:
     if len(v_bands) >= 2:
         main_v_idx = max(range(len(v_bands)), key=lambda idx: v_bands[idx][1] - v_bands[idx][0])
         main_w = v_bands[main_v_idx][1] - v_bands[main_v_idx][0]
+        side_gap = max(30, int(w * 0.12))
 
         for idx in range(main_v_idx):
             b_start, b_end = v_bands[idx]
             b_w = b_end - b_start
             gap = v_bands[idx + 1][0] - b_end
-            if b_w < main_w * 0.25 and gap >= 18 and (b_start <= 6 or gap >= w * 0.08):
+            if b_w < main_w * 0.25 and gap >= side_gap:
                 clean[:, b_start:b_end + 1] = 0
                 out_arr[:, b_start:b_end + 1] = white
 
@@ -533,7 +553,7 @@ def pixel_refine_crop(img: Image.Image, margin_px: int = 12) -> Image.Image:
             b_start, b_end = v_bands[idx]
             b_w = b_end - b_start
             gap = b_start - v_bands[idx - 1][1]
-            if b_w < main_w * 0.25 and gap >= 18 and (b_end >= w - 7 or gap >= w * 0.08):
+            if b_w < main_w * 0.25 and gap >= side_gap:
                 clean[:, b_start:b_end + 1] = 0
                 out_arr[:, b_start:b_end + 1] = white
 
@@ -541,18 +561,34 @@ def pixel_refine_crop(img: Image.Image, margin_px: int = 12) -> Image.Image:
     return _auto_trim_and_pad(out_arr, clean, margin_px=margin_px)
 
 
+def _boxes_overlap(b1: List[int], b2: List[int]) -> bool:
+    if len(b1) != 4 or len(b2) != 4:
+        return False
+    return not (b1[2] <= b2[0] or b1[0] >= b2[2] or b1[3] <= b2[1] or b1[1] >= b2[3])
+
+
 def _apply_edge_text_cuts(
-    out_arr: np.ndarray, binary: np.ndarray, boxes: List[List[int]], min_gap: int = 4
-) -> tuple[bool, list[str]]:
-    """依判斷 AI 提供的邊緣殘字框，確認有全白間隙才切掉"""
+    out_arr: np.ndarray,
+    binary: np.ndarray,
+    boxes: List[List[int]],
+    is_option: bool = False,
+    opt_boxes: Optional[List[List[int]]] = None,
+) -> tuple[bool, list[str], list[List[int]]]:
+    """依判斷 AI 提供的邊緣殘字/鄰圖殘片框裁切；選項圖下半部左右框改轉交連通元件安全移除，避免直切只削掉左括號"""
     h, w = binary.shape
     changed = False
     notes: list[str] = []
+    routed_opt_boxes: list[List[int]] = []
     white = np.array([255, 255, 255], dtype=np.uint8)
+    min_gap_tb = 4
+    min_gap_lr = max(12, int(w * 0.03))  # 拉寬左右白帶門檻，避免誤切頂點字母（如 P）
 
     for box in boxes:
         if len(box) != 4:
             continue
+        if opt_boxes and any(_boxes_overlap(box, ob) for ob in opt_boxes):
+            continue
+
         ymin, xmin, ymax, xmax = box
         ex0 = max(0, int(xmin / 1000 * w))
         ey0 = max(0, int(ymin / 1000 * h))
@@ -580,7 +616,12 @@ def _apply_edge_text_cuts(
                 side = "right"
 
         if side is None:
-            notes.append("邊緣殘字位置偏內(保留原圖)")
+            notes.append("邊緣框位置偏內(保留原圖)")
+            continue
+
+        # 選項附圖下半部左右側的小框，疑似被誤分類的 (A)/(B) 標號，改轉交連通元件處理
+        if is_option and side in ("left", "right") and ey0 >= h * 0.45 and bw_px <= w * 0.40 and bh_px <= h * 0.30:
+            routed_opt_boxes.append(box)
             continue
 
         cut_done = False
@@ -589,7 +630,7 @@ def _apply_edge_text_cuts(
             streak = 0
             gap_start = -1
             best_gap = None
-            for y in range(ey0, min(h, ey1 + 12)):
+            for y in range(ey0, min(h, ey1 + 20)):
                 if np.any(binary[y, :] > 0):
                     seen_ink = True
                     streak = 0
@@ -598,7 +639,7 @@ def _apply_edge_text_cuts(
                     if streak == 0:
                         gap_start = y
                     streak += 1
-                    if streak >= min_gap and y + 1 < h and np.any(binary[y + 1:, :] > 0):
+                    if streak >= min_gap_tb and y + 1 < h and np.any(binary[y + 1:, :] > 0):
                         best_gap = gap_start
             if best_gap is not None:
                 out_arr[:best_gap, :] = white
@@ -610,7 +651,7 @@ def _apply_edge_text_cuts(
             streak = 0
             gap_hi = -1
             best_gap = None
-            for y in range(min(h - 1, ey1), max(-1, ey0 - 13), -1):
+            for y in range(min(h - 1, ey1), max(-1, ey0 - 21), -1):
                 if np.any(binary[y, :] > 0):
                     seen_ink = True
                     streak = 0
@@ -619,7 +660,7 @@ def _apply_edge_text_cuts(
                     if streak == 0:
                         gap_hi = y
                     streak += 1
-                    if streak >= min_gap and y > 0 and np.any(binary[:y, :] > 0):
+                    if streak >= min_gap_tb and y > 0 and np.any(binary[:y, :] > 0):
                         best_gap = gap_hi
             if best_gap is not None:
                 out_arr[best_gap + 1:, :] = white
@@ -631,7 +672,7 @@ def _apply_edge_text_cuts(
             streak = 0
             gap_start = -1
             best_gap = None
-            for x in range(ex0, min(w, ex1 + 12)):
+            for x in range(ex0, min(w, ex1 + 20)):
                 if np.any(binary[:, x] > 0):
                     seen_ink = True
                     streak = 0
@@ -640,7 +681,7 @@ def _apply_edge_text_cuts(
                     if streak == 0:
                         gap_start = x
                     streak += 1
-                    if streak >= min_gap and x + 1 < w and np.any(binary[:, x + 1:] > 0):
+                    if streak >= min_gap_lr and x + 1 < w and np.any(binary[:, x + 1:] > 0):
                         best_gap = gap_start
             if best_gap is not None:
                 out_arr[:, :best_gap] = white
@@ -652,7 +693,7 @@ def _apply_edge_text_cuts(
             streak = 0
             gap_hi = -1
             best_gap = None
-            for x in range(min(w - 1, ex1), max(-1, ex0 - 13), -1):
+            for x in range(min(w - 1, ex1), max(-1, ex0 - 21), -1):
                 if np.any(binary[:, x] > 0):
                     seen_ink = True
                     streak = 0
@@ -661,7 +702,7 @@ def _apply_edge_text_cuts(
                     if streak == 0:
                         gap_hi = x
                     streak += 1
-                    if streak >= min_gap and x > 0 and np.any(binary[:, :x] > 0):
+                    if streak >= min_gap_lr and x > 0 and np.any(binary[:, :x] > 0):
                         best_gap = gap_hi
             if best_gap is not None:
                 out_arr[:, best_gap + 1:] = white
@@ -670,16 +711,17 @@ def _apply_edge_text_cuts(
 
         if cut_done:
             changed = True
+            notes.append(f"edge切:{side}")
         else:
-            notes.append("邊緣殘字無白帶分隔(保留原圖)")
+            notes.append(f"edge無白帶({side},保留原圖)")
 
-    return changed, notes
+    return changed, notes, routed_opt_boxes
 
 
 def _apply_option_label_erasure(
     out_arr: np.ndarray, binary: np.ndarray, boxes: List[List[int]]
 ) -> tuple[bool, list[str]]:
-    """連通元件安全移除選項標號；只要筆畫疑似與圖形相連，就整框放棄保留原圖"""
+    """連通元件安全移除選項標號；加大緩衝容忍框偏移（仍只挑碰觸核心框的獨立字元）"""
     h, w = binary.shape
     changed = False
     notes: list[str] = []
@@ -698,7 +740,8 @@ def _apply_option_label_erasure(
             notes.append("標號框過大(保留原圖)")
             continue
 
-        pad = max(4, min(10, int(0.015 * min(w, h))))
+        # 放大 protected 容器外框，容忍 AI 框略緊/略偏，不至於誤判標號超框
+        pad = max(14, min(28, int(0.06 * min(w, h))))
         px0, py0 = max(0, cx0 - pad), max(0, cy0 - pad)
         px1, py1 = min(w, cx1 + pad), min(h, cy1 + pad)
 
@@ -706,6 +749,7 @@ def _apply_option_label_erasure(
         roi_labels = labels[cy0:cy1, cx0:cx1]
         core_ids = [int(lbl) for lbl in np.unique(roi_labels) if lbl != 0]
         if not core_ids:
+            notes.append("標號框內無墨水")
             continue
 
         erase_ids = []
@@ -723,11 +767,11 @@ def _apply_option_label_erasure(
             else:
                 cross_px += int(np.sum(roi_labels == lbl))
 
-        # 安全煞車：若框內有 >= 25 個像素屬於跨出框外／過大的主圖線段，視為可能相連，放棄抹除
         if cross_px >= 25:
-            notes.append("標號疑與圖形相連(保留原圖)")
+            notes.append(f"標號疑相連(cross={cross_px},保留原圖)")
             continue
         if not erase_ids:
+            notes.append("標號框無符合字元")
             continue
 
         erase_mask = np.isin(labels, erase_ids).astype(np.uint8) * 255
@@ -739,6 +783,7 @@ def _apply_option_label_erasure(
 
         _erase_mask_safe(out_arr, binary, erase_mask, bg_color)
         changed = True
+        notes.append(f"已清標號:{len(erase_ids)}塊")
 
     return changed, notes
 
@@ -749,17 +794,18 @@ def judge_and_clean_figure(
     """輕量判斷 AI 標記 edge_text / option_label / dirty_inside，交由 OpenCV 安全處理"""
     is_option = bool(option_label)
     opt_desc = (
-        f"本圖為「選項附圖」，對應選項編號為「{option_label}」。請特別檢查圖內是否殘留該選項標號（如 ({option_label})、{option_label}. 等獨立編號文字）。"
+        f"本圖為「選項附圖」，對應選項編號為「{option_label}」。請仔細檢查圖片四個角落（特別是左下角與下方中央）是否殘留「({option_label})」或「{option_label}.」；"
+        f"若存在，**務必填入 option_label_boxes**，且邊界框須完整包住左括號、編號與右括號整組文字（例如整個 ({option_label})），絕對不可只框到單一括號，也不可改填進 edge_text_boxes。"
         if is_option
         else "本圖為「題幹附圖」（不是選項附圖），option_label_boxes 請一律回傳空陣列 []。"
     )
 
     prompt = f"""你是數學考卷附圖品質審核助手。{opt_desc}
 
-請嚴格區分「圖形本身」與「非圖形雜字」：
-- 屬於圖形本身、**絕對不可**標記的內容：頂點字母（A, B, C, O, P, Q, R, S 等）、座標軸標籤（x, y, O）、座標值如 (4,0)、數線與統計圖刻度數字、角度與長度標記、圖表標題與圖例、題幹圖中的子圖標籤 (a)/(b)、實心點與虛線。
-- edge_text_boxes：只框選落在圖形四邊外側的「非圖形考卷文字」（如殘留題幹、鄰題文字、備註「註：...」、頁首頁尾），座標 [ymin, xmin, ymax, xmax]（0~1000）。
-- option_label_boxes：僅選項附圖可填；緊貼框選圖內殘留的選項標號（含外括號，如 (A)）。
+請嚴格區分「本題圖形本身」與「非本圖雜訊」：
+- 屬於本題圖形本身、**絕對不可**標記的內容：頂點字母（A, B, C, O, P, Q, R, S 等）、座標軸標籤（x, y, O）、座標值如 (4,0)、數線與統計圖刻度數字、角度與長度標記、圖表標題與圖例、題幹圖中的子圖標籤 (a)/(b)、實心點與虛線。
+- edge_text_boxes：只框選落在圖形四邊外側的「非本圖文字（殘留題幹、鄰題文字、備註）或明顯屬於上一題/下一題的鄰圖殘片」，座標 [ymin, xmin, ymax, xmax]（0~1000）。**絕不可**將選項標號或頂點字母（如左下角 P）填入此欄。
+- option_label_boxes：僅選項附圖可填；完整框選圖內殘留的整個選項標號（含左右括號與字母/數字）。
 - dirty_inside：若圖形內部（非邊緣且非選項標號）夾雜了無法裁邊排除的非圖形文字，設為 true 並於 note 簡述。
 - 正常乾淨的圖請全部回傳空陣列與 false。
 """
@@ -776,16 +822,25 @@ def judge_and_clean_figure(
 
     changed = False
     notes: list[str] = []
+    routed_opt_boxes: list[List[int]] = []
 
     if audit.edge_text_boxes:
-        c_edge, n_edge = _apply_edge_text_cuts(out_arr, binary, audit.edge_text_boxes)
+        c_edge, n_edge, routed_opt_boxes = _apply_edge_text_cuts(
+            out_arr, binary, audit.edge_text_boxes,
+            is_option=is_option,
+            opt_boxes=audit.option_label_boxes if is_option else None,
+        )
         changed = changed or c_edge
         notes.extend(n_edge)
 
-    if is_option and audit.option_label_boxes:
-        c_opt, n_opt = _apply_option_label_erasure(out_arr, binary, audit.option_label_boxes)
-        changed = changed or c_opt
-        notes.extend(n_opt)
+    all_opt_boxes = (audit.option_label_boxes if is_option else []) + (routed_opt_boxes if is_option else [])
+    if is_option:
+        if all_opt_boxes:
+            c_opt, n_opt = _apply_option_label_erasure(out_arr, binary, all_opt_boxes)
+            changed = changed or c_opt
+            notes.extend(n_opt)
+        else:
+            notes.append("未標記選項框")
 
     if audit.dirty_inside:
         notes.append(f"圖內雜字(保留原圖):{audit.note or ''}".rstrip(":"))
