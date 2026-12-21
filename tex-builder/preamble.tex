@@ -160,12 +160,16 @@
   \renewcommand{\opA}{(A)}\renewcommand{\opB}{(B)}\renewcommand{\opC}{(C)}\renewcommand{\opD}{(D)}\renewcommand{\opE}{(E)}%
 }
 
-% 一列 1 選項 (5選項版)
+% 一列 1 選項 (5選項版；若第 5 選項為空或純空白，自動轉給 \opfour 避免印出空 (E))
 \newcommand{\opone}[6][0.88]{%
-  \par\smallskip\noindent
-  \begin{tabular}{l@{\hspace{\opsep}}p{#1\linewidth}}
-  \opA& #2 \\ \opB& #3 \\ \opC& #4 \\ \opD& #5 \\ \opE& #6
-  \end{tabular}\par
+  \ifblank{#6}{%
+    \opfour{#2}{#3}{#4}{#5}%
+  }{%
+    \par\smallskip\noindent
+    \begin{tabular}{l@{\hspace{\opsep}}p{#1\linewidth}}
+    \opA& #2 \\ \opB& #3 \\ \opC& #4 \\ \opD& #5 \\ \opE& #6
+    \end{tabular}\par
+  }%
 }
 % 一列 1 選項 (4選項版)
 \newcommand{\oponef}[5][0.88]{%
@@ -239,16 +243,20 @@
   \fi
 }
 
-% 精簡橫排（適用於行列式、矩陣或短算式；寬度超過時自動換行）
+% 精簡橫排（適用於行列式、矩陣或短算式；若第 5 選項為空或純空白，自動轉給 \oprowf）
 \newcommand{\oprow}[5]{%
-  \par\medskip
-  {\raggedright\leftskip=\tabcolsep\noindent\lineskip=8pt
-  \mbox{\opA\hspace{\opsep}#1}\hspace{0.6em}%
-  \mbox{\opB\hspace{\opsep}#2}\hspace{0.6em}%
-  \mbox{\opC\hspace{\opsep}#3}\hspace{0.6em}%
-  \mbox{\opD\hspace{\opsep}#4}\hspace{0.6em}%
-  \mbox{\opE\hspace{\opsep}#5}\par}%
-  \smallskip
+  \ifblank{#5}{%
+    \oprowf{#1}{#2}{#3}{#4}%
+  }{%
+    \par\medskip
+    {\raggedright\leftskip=\tabcolsep\noindent\lineskip=8pt
+    \mbox{\opA\hspace{\opsep}#1}\hspace{0.6em}%
+    \mbox{\opB\hspace{\opsep}#2}\hspace{0.6em}%
+    \mbox{\opC\hspace{\opsep}#3}\hspace{0.6em}%
+    \mbox{\opD\hspace{\opsep}#4}\hspace{0.6em}%
+    \mbox{\opE\hspace{\opsep}#5}\par}%
+    \smallskip
+  }%
 }
 \newcommand{\oprowf}[4]{%
   \par\medskip
