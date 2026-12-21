@@ -373,7 +373,7 @@ def sanitize_and_validate_body(raw_text: str, fig_names: list[str]) -> tuple[str
         code,
     )
 
-    # 檢查並正規化 \includegraphics 檔名
+    # 檢查並正規化插圖巨集（\figright / \figbelow / \figcap / \includegraphics）檔名
     fig_set = set(fig_names)
     used_figs: list[str] = []
     missing_figs: list[str] = []
@@ -386,10 +386,10 @@ def sanitize_and_validate_body(raw_text: str, fig_names: list[str]) -> tuple[str
             used_figs.append(fname)
             return f"{prefix}{{{fname}}}"
         missing_figs.append(fname)
-        return f"% 缺圖（找不到檔案：{fname}）"
+        return f"% 缺圖（找不到檔案：{fname}）\n"
 
     code = re.sub(
-        r"(\\includegraphics(?:\[[^\]]*\])?)\{([^}]+)\}",
+        r"(\\(?:includegraphics|figright|figbelow|figcap)(?:\[[^\]]*\])?)\s*\{([^}]+)\}",
         _check_inc,
         code,
     )
@@ -474,12 +474,12 @@ def main() -> None:
     if fig_names:
         fig_list_text = "\n".join(f"- {name}" for name in fig_names)
         fig_instruction = (
-            f"本次「可用圖檔清單」（請嚴格使用以下完全一致的檔名插入 \\includegraphics，不要加 figs/ 前綴）：\n"
+            f"本次「可用圖檔清單」（請嚴格使用以下完全一致的檔名填入 \\figright、\\figbelow 或 \\figcap，不要加 figs/ 前綴）：\n"
             f"{fig_list_text}"
         )
     else:
         fig_instruction = (
-            "本次「可用圖檔清單」為空（無已提取附圖）。若原卷有附圖，請勿自行編造檔名或輸出 \\includegraphics，"
+            "本次「可用圖檔清單」為空（無已提取附圖）。若原卷有附圖，請勿自行編造檔名或輸出 \\figright、\\figbelow、\\figcap 或 \\includegraphics，"
             "改在該題後方加上註解 `% 缺圖：題號說明`。"
         )
 
