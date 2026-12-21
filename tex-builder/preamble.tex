@@ -37,6 +37,14 @@
 \usepackage{polynom}  % 多項式長除法
 \everymath{\displaystyle}
 
+% 鎖定矩陣與行列式內部列高為 1.0，不受外層 \arraystretch 影響
+\AtBeginEnvironment{matrix}{\renewcommand{\arraystretch}{1.0}}
+\AtBeginEnvironment{pmatrix}{\renewcommand{\arraystretch}{1.0}}
+\AtBeginEnvironment{bmatrix}{\renewcommand{\arraystretch}{1.0}}
+\AtBeginEnvironment{Bmatrix}{\renewcommand{\arraystretch}{1.0}}
+\AtBeginEnvironment{vmatrix}{\renewcommand{\arraystretch}{1.0}}
+\AtBeginEnvironment{Vmatrix}{\renewcommand{\arraystretch}{1.0}}
+
 %%%%% 繪圖套件 (TikZ) %%%%%
 \usepackage{tikz,pgfplots}
 \usetikzlibrary{arrows.meta,calc,angles,quotes,patterns,patterns.meta,intersections,positioning}
