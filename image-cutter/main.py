@@ -108,6 +108,8 @@ def normalize_section(text: str) -> str:
     mapping = {
         "單一選擇": "單選",
         "單選題": "單選",
+        "選擇": "單選",
+        "選擇題": "單選",
         "多重選擇": "多選",
         "多選題": "多選",
         "選填題": "選填",
@@ -115,6 +117,7 @@ def normalize_section(text: str) -> str:
         "計算題": "計算",
         "混合題": "混合",
     }
+
     return mapping.get(s, s) or "未分類"
 
 
@@ -141,6 +144,31 @@ def create_drive_folder(drive, name: str, parent_id: str):
     }
     folder = drive.files().create(body=metadata, fields="id, webViewLink").execute()
     return folder["id"], folder.get("webViewLink", "")
+
+
+def create_drive_folder(drive, name: str, parent_id: str):
+    metadata = {
+        "name": name,
+        "mimeType": "application/vnd.google-apps.folder",
+        "parents": [parent_id],
+    }
+    folder = drive.files().create(body=metadata, fields="id, webViewLink").execute()
+    return folder["id"], folder.get("webViewLink", "")
+
+
+def archive_existing_folders(drive, name: str, parent_id: str):
+    """建立新資料夾前，將同層的同名舊資料夾改名備份，確保只留唯一最新版"""
+    escaped_name = name.replace("\\", "\\\\").replace("'", "\\'")
+    q = (
+        f"name = '{escaped_name}' and '{parent_id}' in parents "
+        f"and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+    )
+    res = drive.files().list(q=q, fields="files(id, name)").execute()
+    stamp = datetime.now(TW_TZ).strftime("%Y%m%d_%H%M%S")
+    for f in res.get("files", []):
+        drive.files().update(
+            fileId=f["id"], body={"name": f"{name}_舊版_{stamp}"}
+        ).execute()
 
 
 def upload_png(drive, img: Image.Image, filename: str, parent_id: str) -> str:
@@ -197,7 +225,7 @@ def filter_contained_figures(
                 continue
             y2_min, x2_min, y2_max, x2_max = f2.box_2d
             area2 = max(0, y2_max - y2_min) * max(0, x2_max - x2_min)
-            if area2 <= area1:
+            if area2 < area1 or (area2 == area1 and j > i):
                 continue
 
             inter_w = max(0, min(x1_max, x2_max) - max(x1_min, x2_min))
@@ -951,8 +979,9 @@ def main():
                         if i == j:
                             continue
                         area2 = max(1, (r2[2] - r2[0]) * (r2[3] - r2[1]))
-                        if area2 <= area1:
+                        if area2 < area1 or (area2 == area1 and j > i):
                             continue
+
                         inter_w = max(0, min(r1[2], r2[2]) - max(r1[0], r2[0]))
                         inter_h = max(0, min(r1[3], r2[3]) - max(r1[1], r2[1]))
                         if (inter_w * inter_h) / area1 >= 0.60:
@@ -987,6 +1016,7 @@ def main():
                 continue
 
             # 建立輸出資料夾並上傳圖片
+            archive_existing_folders(drive, stem_name, FOLDER_ID_OUTPUT)
             out_folder_id, out_folder_link = create_drive_folder(drive, stem_name, FOLDER_ID_OUTPUT)
             name_counter = {}
             detail_rows = []
