@@ -182,6 +182,46 @@
   \smallskip
 }
 
+%%%%% 圖片會依寬度與高度上限等比例縮小（不變形）；之後若覺得圖偏大或偏小，只要改 3.4cm、4.5cm、2.8cm 這三個數字即可。
+%%%%% 插圖排版指令（具備真實高度，自動推開下一題並限制最大尺寸） %%%%%
+% 1. 單題右圖（左文右圖）：\figright[右欄比例，預設0.28]{檔名}{題目文字}
+\newcommand{\figright}[3][0.28]{%
+  \begin{minipage}[t]{\dimexpr 0.96\linewidth - #1\linewidth\relax}%
+    \strut\ignorespaces #3%
+  \end{minipage}\hfill%
+  \begin{minipage}[t]{#1\linewidth}%
+    \centering\leavevmode%
+    \raisebox{\dimexpr-\height+\ht\strutbox\relax}{%
+      \includegraphics[width=\linewidth,height=3.4cm,keepaspectratio]{#2}%
+    }%
+  \end{minipage}\par\smallskip
+}
+
+% 2. 題下放圖（單圖置中）：\figbelow[寬度比例，預設0.6]{檔名}
+\newcommand{\figbelow}[2][0.6]{%
+  \par\smallskip
+  \begin{center}
+    \includegraphics[width=#1\linewidth,height=4.5cm,keepaspectratio]{#2}
+  \end{center}
+  \smallskip
+}
+
+% 3. 多題集中圖區／同題多圖橫排（自動換列，預設一排 3 張）：
+%    \figgroup{ \figcap[第 2 題]{圖1.png} \figcap[第 3 題]{圖2.png} }
+\newcommand{\figgroup}[1]{%
+  \par\smallskip
+  {\centering\lineskip=8pt #1\par}%
+  \smallskip
+}
+% 搭配 \figgroup 使用；若為同題多圖不需標籤，可省略 [...]
+\newcommand{\figcap}[2][]{%
+  \begin{minipage}[b]{0.28\linewidth}%
+    \centering
+    \includegraphics[width=\linewidth,height=2.8cm,keepaspectratio]{#2}%
+    \if\relax\detokenize{#1}\relax\else\par\vspace{2pt}{\small #1}\fi
+  \end{minipage}\hspace{0.8em}%
+}
+
 %%%%% 調整行距 %%%%%
 %%% \begin{spacing}{1.7}
 %%% \end{spacing}
