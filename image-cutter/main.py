@@ -59,6 +59,24 @@ class PageAnalysis(BaseModel):
 class RefinedBox(BaseModel):
     box_2d: List[int] = Field(description="緊貼純圖形與所有頂點字母、座標軸的精準邊界框 [ymin, xmin, ymax, xmax]，範圍 0 到 1000")
 
+class FigureAudit(BaseModel):
+    edge_text_boxes: List[List[int]] = Field(
+        default_factory=list,
+        description="位於圖形四邊外側的非圖形文字緊密框 [ymin, xmin, ymax, xmax]（0~1000），如題幹殘字、備註、鄰題文字、頁首頁尾。絕不可框入頂點字母、座標、刻度或圖形線條。",
+    )
+    option_label_boxes: List[List[int]] = Field(
+        default_factory=list,
+        description="僅當本圖為選項附圖時，填入圖內獨立選項標號（如 (A)~(E)、(1)~(5)）的緊密框 [ymin, xmin, ymax, xmax]（0~1000）；否則回傳空陣列 []。",
+    )
+    dirty_inside: bool = Field(
+        default=False,
+        description="若圖形內部（非邊緣且非選項標號）夾雜了無法藉由裁邊排除的非圖形文字或題幹殘字，設為 true；否則 false。",
+    )
+    note: Optional[str] = Field(
+        default="",
+        description="若 dirty_inside 為 true，簡述異常內容（15 字內）；否則留空。",
+    )
+
 def now_str() -> str:
     return datetime.now(TW_TZ).strftime("%Y-%m-%d %H:%M:%S")
 
@@ -388,32 +406,75 @@ def refine_crop_with_gemini(
     return coarse_img, (c_left, c_top, c_right, c_bottom)
 
 
+def _erase_mask_safe(
+    out_arr: np.ndarray, binary: np.ndarray, erase_mask: np.ndarray, bg_color: np.ndarray
+) -> None:
+    """只清除 erase_mask 與其不碰觸保留筆畫的 1px 抗鋸齒外暈"""
+    kept_mask = ((binary > 0) & (erase_mask == 0)).astype(np.uint8) * 255
+    kernel = np.ones((3, 3), np.uint8)
+    erase_halo = cv2.dilate(erase_mask, kernel, iterations=1)
+    kept_protect = cv2.dilate(kept_mask, kernel, iterations=1)
+    erase_final = cv2.bitwise_or(
+        erase_mask,
+        cv2.bitwise_and(erase_halo, cv2.bitwise_not(kept_protect)),
+    )
+    out_arr[erase_final > 0] = bg_color
+    binary[erase_mask > 0] = 0
+
+
+def _auto_trim_and_pad(out_arr: np.ndarray, mask: np.ndarray, margin_px: int = 12) -> Image.Image:
+    """依有效墨水裁邊（保留 2px 抗鋸齒），四周統一補純白外框至 margin_px"""
+    coords = cv2.findNonZero(mask)
+    if coords is None:
+        return Image.fromarray(out_arr)
+    h, w = mask.shape
+    x, y, bw, bh = cv2.boundingRect(coords)
+    halo = 2
+    left = max(0, x - halo)
+    top = max(0, y - halo)
+    right = min(w, x + bw + halo)
+    bottom = min(h, y + bh + halo)
+
+    cropped = out_arr[top:bottom, left:right]
+    if cropped.shape[0] < 10 or cropped.shape[1] < 10:
+        return Image.fromarray(out_arr)
+
+    pad_l = max(0, margin_px - (x - left))
+    pad_t = max(0, margin_px - (y - top))
+    pad_r = max(0, margin_px - (right - (x + bw)))
+    pad_b = max(0, margin_px - (bottom - (y + bh)))
+    padded = cv2.copyMakeBorder(
+        cropped, pad_t, pad_b, pad_l, pad_r,
+        borderType=cv2.BORDER_CONSTANT,
+        value=(255, 255, 255),
+    )
+    return Image.fromarray(padded)
+
+
 def pixel_refine_crop(img: Image.Image, margin_px: int = 12) -> Image.Image:
     # 轉成灰階並二值化（黑線/文字變 255，白底變 0）
-    arr = np.array(img.convert("RGB"))
-    gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+    out_arr = np.array(img.convert("RGB")).copy()
+    gray = cv2.cvtColor(out_arr, cv2.COLOR_RGB2GRAY)
     _, binary = cv2.threshold(gray, 215, 255, cv2.THRESH_BINARY_INV)
     h, w = binary.shape
     if h < 20 or w < 20:
         return img
 
-    # 1. 清除極微小的掃描雜點（面積小於 3 像素）
-    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
-    clean = np.zeros_like(binary)
-    for i in range(1, num_labels):
-        if stats[i, cv2.CC_STAT_AREA] >= 3:
-            clean[labels == i] = 255
+    # 1. 不過濾極小雜點，完整保留小數點、實心點、負號與虛線短段
+    clean = binary.copy()
+    white = np.array([255, 255, 255], dtype=np.uint8)
 
-    # 2. 移除靠近頂部或底部的水平分隔線／框線（改用連通元件判斷，抗掃描傾斜）
+    # 2. 移除靠近頂部或底部的水平分隔線／框線（抗掃描傾斜）
     num_l2, labels2, stats2, _ = cv2.connectedComponentsWithStats(clean, connectivity=8)
     for i in range(1, num_l2):
         cy = stats2[i, cv2.CC_STAT_TOP]
         cw = stats2[i, cv2.CC_STAT_WIDTH]
         ch = stats2[i, cv2.CC_STAT_HEIGHT]
         if cw > w * 0.55 and ch < h * 0.15 and (cy < h * 0.18 or cy + ch > h * 0.85):
-            clean[labels2 == i] = 0
+            mask_i = (labels2 == i).astype(np.uint8) * 255
+            _erase_mask_safe(out_arr, clean, mask_i, white)
 
-    # 3. 白帶偵測：移除最上方被空白隔開的「寬文字帶」或「貼頂殘留字」，同時保留窄小的頂點字母（如 C、y）
+    # 3. 上方白帶偵測：只移除被空白隔開的「寬文字帶」（窄小貼頂字母交給判斷 AI）
     row_has_ink = np.sum(clean > 0, axis=1) > 2
     bands = []
     in_band = False
@@ -435,14 +496,13 @@ def pixel_refine_crop(img: Image.Image, margin_px: int = 12) -> Image.Image:
             b_start, b_end = bands[idx]
             b_h = b_end - b_start
             gap = bands[idx + 1][0] - b_end
-            # 計算該水平區塊的實際寬度
             cols = np.where(np.sum(clean[b_start:b_end + 1, :] > 0, axis=0) > 0)[0]
             b_w = (cols[-1] - cols[0]) if len(cols) > 0 else 0
-            # 若高度較扁、與主圖有明顯白帶空隙，且屬於「較寬文字行」或「直接貼齊頂部邊緣」，則視為雜訊切除
-            if b_h < main_h * 0.25 and gap >= 6 and (b_w > w * 0.35 or b_start <= 2):
+            if b_h < main_h * 0.25 and gap >= 6 and b_w > w * 0.35:
                 clean[b_start:b_end + 1, :] = 0
-    
-    # 3.5 左右白帶偵測：移除最左或最右側被明顯空白隔開的「隔壁選項殘影」（如 → x）
+                out_arr[b_start:b_end + 1, :] = white
+
+    # 3.5 左右白帶偵測：移除最左或最右側被明顯空白隔開的「隔壁選項殘影」
     col_has_ink = np.sum(clean > 0, axis=0) > 2
     v_bands = []
     in_v = False
@@ -461,36 +521,277 @@ def pixel_refine_crop(img: Image.Image, margin_px: int = 12) -> Image.Image:
         main_v_idx = max(range(len(v_bands)), key=lambda idx: v_bands[idx][1] - v_bands[idx][0])
         main_w = v_bands[main_v_idx][1] - v_bands[main_v_idx][0]
 
-        # 檢查左側孤立殘影
         for idx in range(main_v_idx):
             b_start, b_end = v_bands[idx]
             b_w = b_end - b_start
             gap = v_bands[idx + 1][0] - b_end
             if b_w < main_w * 0.25 and gap >= 18 and (b_start <= 6 or gap >= w * 0.08):
                 clean[:, b_start:b_end + 1] = 0
+                out_arr[:, b_start:b_end + 1] = white
 
-        # 檢查右側孤立殘影
         for idx in range(main_v_idx + 1, len(v_bands)):
             b_start, b_end = v_bands[idx]
             b_w = b_end - b_start
             gap = b_start - v_bands[idx - 1][1]
             if b_w < main_w * 0.25 and gap >= 18 and (b_end >= w - 7 or gap >= w * 0.08):
                 clean[:, b_start:b_end + 1] = 0
+                out_arr[:, b_start:b_end + 1] = white
 
-    # 4. 依剩餘有效墨水像素抓出精準外框，四周統一留白 12 像素
-    coords = cv2.findNonZero(clean)
-    if coords is None:
-        return img
-    x, y, bw, bh = cv2.boundingRect(coords)
+    # 4. 自動裁邊並統一四周補純白 12 px
+    return _auto_trim_and_pad(out_arr, clean, margin_px=margin_px)
 
-    left = max(0, x - margin_px)
-    top = max(0, y - margin_px)
-    right = min(w, x + bw + margin_px)
-    bottom = min(h, y + bh + margin_px)
 
-    if (right - left) < 20 or (bottom - top) < 20:
-        return img
-    return img.crop((left, top, right, bottom))
+def _apply_edge_text_cuts(
+    out_arr: np.ndarray, binary: np.ndarray, boxes: List[List[int]], min_gap: int = 4
+) -> tuple[bool, list[str]]:
+    """依判斷 AI 提供的邊緣殘字框，確認有全白間隙才切掉"""
+    h, w = binary.shape
+    changed = False
+    notes: list[str] = []
+    white = np.array([255, 255, 255], dtype=np.uint8)
+
+    for box in boxes:
+        if len(box) != 4:
+            continue
+        ymin, xmin, ymax, xmax = box
+        ex0 = max(0, int(xmin / 1000 * w))
+        ey0 = max(0, int(ymin / 1000 * h))
+        ex1 = min(w, int(xmax / 1000 * w))
+        ey1 = min(h, int(ymax / 1000 * h))
+        if ex1 <= ex0 or ey1 <= ey0:
+            continue
+
+        bw_px, bh_px = ex1 - ex0, ey1 - ey0
+        cand_top = ey0 <= h * 0.15 and ey1 <= h * 0.50
+        cand_bot = ey1 >= h * 0.85 and ey0 >= h * 0.50
+        cand_left = ex0 <= w * 0.15 and ex1 <= w * 0.50
+        cand_right = ex1 >= w * 0.85 and ex0 >= w * 0.50
+
+        side = None
+        if (cand_top or cand_bot) and (bw_px >= bh_px or not (cand_left or cand_right)):
+            if cand_top and (not cand_bot or ey0 <= (h - ey1)):
+                side = "top"
+            else:
+                side = "bottom"
+        elif cand_left or cand_right:
+            if cand_left and (not cand_right or ex0 <= (w - ex1)):
+                side = "left"
+            else:
+                side = "right"
+
+        if side is None:
+            notes.append("邊緣殘字位置偏內(保留原圖)")
+            continue
+
+        cut_done = False
+        if side == "top":
+            seen_ink = False
+            streak = 0
+            gap_start = -1
+            best_gap = None
+            for y in range(ey0, min(h, ey1 + 12)):
+                if np.any(binary[y, :] > 0):
+                    seen_ink = True
+                    streak = 0
+                    gap_start = -1
+                elif seen_ink:
+                    if streak == 0:
+                        gap_start = y
+                    streak += 1
+                    if streak >= min_gap and y + 1 < h and np.any(binary[y + 1:, :] > 0):
+                        best_gap = gap_start
+            if best_gap is not None:
+                out_arr[:best_gap, :] = white
+                binary[:best_gap, :] = 0
+                cut_done = True
+
+        elif side == "bottom":
+            seen_ink = False
+            streak = 0
+            gap_hi = -1
+            best_gap = None
+            for y in range(min(h - 1, ey1), max(-1, ey0 - 13), -1):
+                if np.any(binary[y, :] > 0):
+                    seen_ink = True
+                    streak = 0
+                    gap_hi = -1
+                elif seen_ink:
+                    if streak == 0:
+                        gap_hi = y
+                    streak += 1
+                    if streak >= min_gap and y > 0 and np.any(binary[:y, :] > 0):
+                        best_gap = gap_hi
+            if best_gap is not None:
+                out_arr[best_gap + 1:, :] = white
+                binary[best_gap + 1:, :] = 0
+                cut_done = True
+
+        elif side == "left":
+            seen_ink = False
+            streak = 0
+            gap_start = -1
+            best_gap = None
+            for x in range(ex0, min(w, ex1 + 12)):
+                if np.any(binary[:, x] > 0):
+                    seen_ink = True
+                    streak = 0
+                    gap_start = -1
+                elif seen_ink:
+                    if streak == 0:
+                        gap_start = x
+                    streak += 1
+                    if streak >= min_gap and x + 1 < w and np.any(binary[:, x + 1:] > 0):
+                        best_gap = gap_start
+            if best_gap is not None:
+                out_arr[:, :best_gap] = white
+                binary[:, :best_gap] = 0
+                cut_done = True
+
+        elif side == "right":
+            seen_ink = False
+            streak = 0
+            gap_hi = -1
+            best_gap = None
+            for x in range(min(w - 1, ex1), max(-1, ex0 - 13), -1):
+                if np.any(binary[:, x] > 0):
+                    seen_ink = True
+                    streak = 0
+                    gap_hi = -1
+                elif seen_ink:
+                    if streak == 0:
+                        gap_hi = x
+                    streak += 1
+                    if streak >= min_gap and x > 0 and np.any(binary[:, :x] > 0):
+                        best_gap = gap_hi
+            if best_gap is not None:
+                out_arr[:, best_gap + 1:] = white
+                binary[:, best_gap + 1:] = 0
+                cut_done = True
+
+        if cut_done:
+            changed = True
+        else:
+            notes.append("邊緣殘字無白帶分隔(保留原圖)")
+
+    return changed, notes
+
+
+def _apply_option_label_erasure(
+    out_arr: np.ndarray, binary: np.ndarray, boxes: List[List[int]]
+) -> tuple[bool, list[str]]:
+    """連通元件安全移除選項標號；只要筆畫疑似與圖形相連，就整框放棄保留原圖"""
+    h, w = binary.shape
+    changed = False
+    notes: list[str] = []
+
+    for box in boxes:
+        if len(box) != 4:
+            continue
+        ymin, xmin, ymax, xmax = box
+        cx0 = max(0, int(xmin / 1000 * w))
+        cy0 = max(0, int(ymin / 1000 * h))
+        cx1 = min(w, int(xmax / 1000 * w))
+        cy1 = min(h, int(ymax / 1000 * h))
+        if cx1 <= cx0 or cy1 <= cy0:
+            continue
+        if (cx1 - cx0) > w * 0.45 or (cy1 - cy0) > h * 0.35:
+            notes.append("標號框過大(保留原圖)")
+            continue
+
+        pad = max(4, min(10, int(0.015 * min(w, h))))
+        px0, py0 = max(0, cx0 - pad), max(0, cy0 - pad)
+        px1, py1 = min(w, cx1 + pad), min(h, cy1 + pad)
+
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
+        roi_labels = labels[cy0:cy1, cx0:cx1]
+        core_ids = [int(lbl) for lbl in np.unique(roi_labels) if lbl != 0]
+        if not core_ids:
+            continue
+
+        erase_ids = []
+        cross_px = 0
+        for lbl in core_ids:
+            lx = stats[lbl, cv2.CC_STAT_LEFT]
+            ly = stats[lbl, cv2.CC_STAT_TOP]
+            lw = stats[lbl, cv2.CC_STAT_WIDTH]
+            lh = stats[lbl, cv2.CC_STAT_HEIGHT]
+            area = stats[lbl, cv2.CC_STAT_AREA]
+            contained = lx >= px0 and ly >= py0 and (lx + lw) <= px1 and (ly + lh) <= py1
+            char_sized = lw <= w * 0.35 and lh <= h * 0.28 and area <= w * h * 0.05
+            if contained and char_sized:
+                erase_ids.append(lbl)
+            else:
+                cross_px += int(np.sum(roi_labels == lbl))
+
+        # 安全煞車：若框內有 >= 25 個像素屬於跨出框外／過大的主圖線段，視為可能相連，放棄抹除
+        if cross_px >= 25:
+            notes.append("標號疑與圖形相連(保留原圖)")
+            continue
+        if not erase_ids:
+            continue
+
+        erase_mask = np.isin(labels, erase_ids).astype(np.uint8) * 255
+        roi_bg_mask = binary[py0:py1, px0:px1] == 0
+        if np.any(roi_bg_mask):
+            bg_color = np.median(out_arr[py0:py1, px0:px1][roi_bg_mask], axis=0).astype(np.uint8)
+        else:
+            bg_color = np.array([255, 255, 255], dtype=np.uint8)
+
+        _erase_mask_safe(out_arr, binary, erase_mask, bg_color)
+        changed = True
+
+    return changed, notes
+
+
+def judge_and_clean_figure(
+    client: genai.Client, img: Image.Image, option_label: str = "", margin_px: int = 12
+) -> tuple[Image.Image, str]:
+    """輕量判斷 AI 標記 edge_text / option_label / dirty_inside，交由 OpenCV 安全處理"""
+    is_option = bool(option_label)
+    opt_desc = (
+        f"本圖為「選項附圖」，對應選項編號為「{option_label}」。請特別檢查圖內是否殘留該選項標號（如 ({option_label})、{option_label}. 等獨立編號文字）。"
+        if is_option
+        else "本圖為「題幹附圖」（不是選項附圖），option_label_boxes 請一律回傳空陣列 []。"
+    )
+
+    prompt = f"""你是數學考卷附圖品質審核助手。{opt_desc}
+
+請嚴格區分「圖形本身」與「非圖形雜字」：
+- 屬於圖形本身、**絕對不可**標記的內容：頂點字母（A, B, C, O, P, Q, R, S 等）、座標軸標籤（x, y, O）、座標值如 (4,0)、數線與統計圖刻度數字、角度與長度標記、圖表標題與圖例、題幹圖中的子圖標籤 (a)/(b)、實心點與虛線。
+- edge_text_boxes：只框選落在圖形四邊外側的「非圖形考卷文字」（如殘留題幹、鄰題文字、備註「註：...」、頁首頁尾），座標 [ymin, xmin, ymax, xmax]（0~1000）。
+- option_label_boxes：僅選項附圖可填；緊貼框選圖內殘留的選項標號（含外括號，如 (A)）。
+- dirty_inside：若圖形內部（非邊緣且非選項標號）夾雜了無法裁邊排除的非圖形文字，設為 true 並於 note 簡述。
+- 正常乾淨的圖請全部回傳空陣列與 false。
+"""
+    try:
+        response = call_gemini_with_retry(client, [img, prompt], FigureAudit)
+        audit = FigureAudit.model_validate_json(response.text)
+    except Exception as e:
+        print(f"    審圖失敗，保留原圖：{e}")
+        return img, "審圖略過(保留原圖)"
+
+    out_arr = np.array(img.convert("RGB")).copy()
+    gray = cv2.cvtColor(out_arr, cv2.COLOR_RGB2GRAY)
+    _, binary = cv2.threshold(gray, 215, 255, cv2.THRESH_BINARY_INV)
+
+    changed = False
+    notes: list[str] = []
+
+    if audit.edge_text_boxes:
+        c_edge, n_edge = _apply_edge_text_cuts(out_arr, binary, audit.edge_text_boxes)
+        changed = changed or c_edge
+        notes.extend(n_edge)
+
+    if is_option and audit.option_label_boxes:
+        c_opt, n_opt = _apply_option_label_erasure(out_arr, binary, audit.option_label_boxes)
+        changed = changed or c_opt
+        notes.extend(n_opt)
+
+    if audit.dirty_inside:
+        notes.append(f"圖內雜字(保留原圖):{audit.note or ''}".rstrip(":"))
+
+    final_img = _auto_trim_and_pad(out_arr, binary, margin_px=margin_px) if changed else img
+    return final_img, "；".join(dict.fromkeys(notes))
 
 
 def update_main_row(sheets, row_idx: int, values: list):
@@ -507,7 +808,7 @@ def append_detail_rows(sheets, rows: list):
         return
     sheets.spreadsheets().values().append(
         spreadsheetId=SPREADSHEET_ID,
-        range="切圖明細!A:I",
+        range="切圖明細!A:J",
         valueInputOption="USER_ENTERED",
         insertDataOption="INSERT_ROWS",
         body={"values": rows},
@@ -603,7 +904,12 @@ def main():
                             is_dup = True
                             break
                     if not is_dup:
-                        all_crops.append((p_idx, fig1, img1))
+                        opt_clean = sanitize_name(fig1.option).strip("()（）")
+                        cleaned_img, audit_note = judge_and_clean_figure(
+                            gemini_client, img1, option_label=opt_clean, margin_px=12
+                        )
+                        all_crops.append((p_idx, fig1, cleaned_img, audit_note))
+                        time.sleep(1.0)
                 
                 if sanitize_name(analysis.last_section_num):
                     prev_section_num = sanitize_name(analysis.last_section_num)
@@ -630,7 +936,7 @@ def main():
             name_counter = {}
             detail_rows = []
 
-            for p_idx, fig, cropped in all_crops:
+            for p_idx, fig, cropped, audit_note in all_crops:
                 sec_num = sanitize_name(fig.section_num)
                 sec = normalize_section(fig.section)
                 qnum = format_qnum(fig.question_num)
@@ -661,6 +967,7 @@ def main():
                     out_filename,
                     json.dumps(fig.box_2d),
                     f'=HYPERLINK("{img_link}", "開啟圖片")' if img_link else "",
+                    audit_note,
                 ])
 
             append_detail_rows(sheets, detail_rows)
