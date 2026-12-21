@@ -389,7 +389,7 @@ def sanitize_and_validate_body(raw_text: str, fig_names: list[str]) -> tuple[str
         return f"% 缺圖（找不到檔案：{fname}）\n"
 
     code = re.sub(
-        r"(\\(?:includegraphics|figright|figbelow|figcap)(?:\[[^\]]*\])?)\s*\{([^}]+)\}",
+        r"(\\(?:includegraphics|figright|figbelow|figcap|opimg)(?:\[[^\]]*\])?)\s*\{([^}]+)\}",
         _check_inc,
         code,
     )
@@ -474,15 +474,15 @@ def main() -> None:
     if fig_names:
         fig_list_text = "\n".join(f"- {name}" for name in fig_names)
         fig_instruction = (
-            f"本次「可用圖檔清單」（請嚴格使用以下完全一致的檔名填入 \\figright、\\figbelow 或 \\figcap，不要加 figs/ 前綴）：\n"
+            f"本次「可用圖檔清單」（請嚴格使用以下完全一致的檔名填入 \\figright、\\figbelow、\\figcap 或 \\opimg，不要加 figs/ 前綴）：\n"
             f"{fig_list_text}"
         )
     else:
         fig_instruction = (
-            "本次「可用圖檔清單」為空（無已提取附圖）。若原卷有附圖，請勿自行編造檔名或輸出 \\figright、\\figbelow、\\figcap 或 \\includegraphics，"
+            "本次「可用圖檔清單」為空（無已提取附圖）。若原卷有附圖，請勿自行編造檔名或輸出 \\figright、\\figbelow、\\figcap、\\opimg 或 \\includegraphics，"
             "改在該題後方加上註解 `% 缺圖：題號說明`。"
         )
-
+    
     user_prompt = (
         "請依照系統指令的所有 LaTeX 排版規範，將以下考卷完整重製為純題目 LaTeX 內容。\n"
         "再次提醒：完全不要輸出任何答案、詳解、解析、\\ansis 或 ansblock；"
