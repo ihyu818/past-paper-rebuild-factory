@@ -286,6 +286,14 @@
   \end{minipage}\hspace{0.8em}%
 }
 
+% 4. 圖片選項（搭配 \optwof 或 \opfour 使用，讓 (A) 對齊圖片左上角）
+%    【尺寸調整備忘】預設最大高度 2.8cm，圖片下方自動留白 6pt（避免 2×2 兩列太貼）
+\newcommand{\opimg}[2][2.8cm]{%
+  \raisebox{\dimexpr-\height+\ht\strutbox\relax}[\ht\strutbox][\dimexpr\height-\ht\strutbox+6pt\relax]{%
+    \includegraphics[width=\dimexpr\linewidth - 2.6em\relax,height=#1,keepaspectratio]{#2}%
+  }%
+}
+
 %%%%% 調整行距 %%%%%
 %%% \begin{spacing}{1.7}
 %%% \end{spacing}
