@@ -158,6 +158,27 @@
   \end{tabular}\par
 }
 
+% 精簡橫排（適用於行列式、矩陣或短算式；寬度超過時自動換行）
+\newcommand{\oprow}[5]{%
+  \par\medskip
+  {\raggedright\noindent\lineskip=8pt
+  \mbox{(1)\,#1}\hspace{0.6em}%
+  \mbox{(2)\,#2}\hspace{0.6em}%
+  \mbox{(3)\,#3}\hspace{0.6em}%
+  \mbox{(4)\,#4}\hspace{0.6em}%
+  \mbox{(5)\,#5}\par}%
+  \smallskip
+}
+\newcommand{\oprowf}[4]{%
+  \par\medskip
+  {\raggedright\noindent\lineskip=8pt
+  \mbox{(1)\,#1}\hspace{0.6em}%
+  \mbox{(2)\,#2}\hspace{0.6em}%
+  \mbox{(3)\,#3}\hspace{0.6em}%
+  \mbox{(4)\,#4}\par}%
+  \smallskip
+}
+
 %%%%% 調整行距 %%%%%
 %%% \begin{spacing}{1.7}
 %%% \end{spacing}
