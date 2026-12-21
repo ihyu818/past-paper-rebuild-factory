@@ -144,41 +144,68 @@
 \let\nd\dc
 
 %%%%% 選項排版指令（改用 \linewidth 確保左文右圖時不溢出） %%%%%
-% 統一設定「編號 (1)」與「選項內容」的間距（想調寬調窄只改這一行，直排橫排同步）
+% 統一設定「編號」與「選項內容」的間距（想調寬調窄只改這一行，直排橫排同步）
 \newcommand{\opsep}{0.5em}
+
+% 選項標號（預設數字；原卷為 (A)(B)(C)(D) 時呼叫 \opuseABCD，切回數字用 \opuseNum）
+\newcommand{\opA}{(1)}\newcommand{\opB}{(2)}\newcommand{\opC}{(3)}\newcommand{\opD}{(4)}\newcommand{\opE}{(5)}
+\newcommand{\opuseNum}{%
+  \renewcommand{\opA}{(1)}\renewcommand{\opB}{(2)}\renewcommand{\opC}{(3)}\renewcommand{\opD}{(4)}\renewcommand{\opE}{(5)}%
+}
+\newcommand{\opuseABCD}{%
+  \renewcommand{\opA}{(A)}\renewcommand{\opB}{(B)}\renewcommand{\opC}{(C)}\renewcommand{\opD}{(D)}\renewcommand{\opE}{(E)}%
+}
 
 % 一列 1 選項 (5選項版)
 \newcommand{\opone}[6][0.88]{%
   \par\smallskip\noindent
   \begin{tabular}{l@{\hspace{\opsep}}p{#1\linewidth}}
-  (1)& #2 \\ (2)& #3 \\ (3)& #4 \\ (4)& #5 \\ (5)& #6
+  \opA& #2 \\ \opB& #3 \\ \opC& #4 \\ \opD& #5 \\ \opE& #6
   \end{tabular}\par
 }
 % 一列 1 選項 (4選項版)
 \newcommand{\oponef}[5][0.88]{%
   \par\smallskip\noindent
   \begin{tabular}{l@{\hspace{\opsep}}p{#1\linewidth}}
-  (1)& #2 \\ (2)& #3 \\ (3)& #4 \\ (4)& #5
+  \opA& #2 \\ \opB& #3 \\ \opC& #4 \\ \opD& #5
   \end{tabular}\par
+}
+% 一列 4 選項等寬均勻分布（適用於國中單選等簡短 4 選項）
+\newsavebox{\oplblbox}
+\newcommand{\opcell}[3]{%
+  \parbox[t]{#1}{%
+    \raggedright
+    \sbox{\oplblbox}{#2\hspace{\opsep}}%
+    \hangindent=\wd\oplblbox\hangafter=1\leavevmode\usebox{\oplblbox}#3%
+  }%
+}
+\newcommand{\opfour}[4]{%
+  \par\smallskip\noindent
+  \hspace*{\tabcolsep}%
+  \opcell{\dimexpr 0.25\linewidth - 2\tabcolsep\relax}{\opA}{#1}\hspace{2\tabcolsep}%
+  \opcell{\dimexpr 0.25\linewidth - 2\tabcolsep\relax}{\opB}{#2}\hspace{2\tabcolsep}%
+  \opcell{\dimexpr 0.25\linewidth - 2\tabcolsep\relax}{\opC}{#3}\hspace{2\tabcolsep}%
+  \opcell{\dimexpr 0.25\linewidth - 2\tabcolsep\relax}{\opD}{#4}%
+  \par\smallskip
 }
 % 精簡橫排（適用於行列式、矩陣或短算式；寬度超過時自動換行）
 \newcommand{\oprow}[5]{%
   \par\medskip
   {\raggedright\leftskip=\tabcolsep\noindent\lineskip=8pt
-  \mbox{(1)\hspace{\opsep}#1}\hspace{0.6em}%
-  \mbox{(2)\hspace{\opsep}#2}\hspace{0.6em}%
-  \mbox{(3)\hspace{\opsep}#3}\hspace{0.6em}%
-  \mbox{(4)\hspace{\opsep}#4}\hspace{0.6em}%
-  \mbox{(5)\hspace{\opsep}#5}\par}%
+  \mbox{\opA\hspace{\opsep}#1}\hspace{0.6em}%
+  \mbox{\opB\hspace{\opsep}#2}\hspace{0.6em}%
+  \mbox{\opC\hspace{\opsep}#3}\hspace{0.6em}%
+  \mbox{\opD\hspace{\opsep}#4}\hspace{0.6em}%
+  \mbox{\opE\hspace{\opsep}#5}\par}%
   \smallskip
 }
 \newcommand{\oprowf}[4]{%
   \par\medskip
   {\raggedright\leftskip=\tabcolsep\noindent\lineskip=8pt
-  \mbox{(1)\hspace{\opsep}#1}\hspace{0.6em}%
-  \mbox{(2)\hspace{\opsep}#2}\hspace{0.6em}%
-  \mbox{(3)\hspace{\opsep}#3}\hspace{0.6em}%
-  \mbox{(4)\hspace{\opsep}#4}\par}%
+  \mbox{\opA\hspace{\opsep}#1}\hspace{0.6em}%
+  \mbox{\opB\hspace{\opsep}#2}\hspace{0.6em}%
+  \mbox{\opC\hspace{\opsep}#3}\hspace{0.6em}%
+  \mbox{\opD\hspace{\opsep}#4}\par}%
   \smallskip
 }
 
