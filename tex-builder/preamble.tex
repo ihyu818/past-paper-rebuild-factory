@@ -171,23 +171,55 @@
   \end{tabular}\par
 }
 % 一列 4 選項等寬均勻分布（適用於國中單選等簡短 4 選項）
+% 一列 4 / 2 / 1 選項自動排版（先量實際寬度：放得下 1×4 → 否則 2×2 → 再否則退回直排）
 \newsavebox{\oplblbox}
+\newlength{\opmaxw}
+\newlength{\optmpw}
 \newcommand{\opcell}[3]{%
   \parbox[t]{#1}{%
     \raggedright
     \sbox{\oplblbox}{#2\hspace{\opsep}}%
-    \hangindent=\wd\oplblbox\hangafter=1\leavevmode\usebox{\oplblbox}#3%
+    \hangindent=\wd\oplblbox\hangafter=1\leavevmode\usebox{\oplblbox}#3\strut%
   }%
 }
-\newcommand{\opfour}[4]{%
+\newcommand{\opmeasuremax}[4]{%
+  \setlength{\opmaxw}{0pt}%
+  \settowidth{\optmpw}{\opA\hspace{\opsep}#1}\ifdim\optmpw>\opmaxw\setlength{\opmaxw}{\optmpw}\fi%
+  \settowidth{\optmpw}{\opB\hspace{\opsep}#2}\ifdim\optmpw>\opmaxw\setlength{\opmaxw}{\optmpw}\fi%
+  \settowidth{\optmpw}{\opC\hspace{\opsep}#3}\ifdim\optmpw>\opmaxw\setlength{\opmaxw}{\optmpw}\fi%
+  \settowidth{\optmpw}{\opD\hspace{\opsep}#4}\ifdim\optmpw>\opmaxw\setlength{\opmaxw}{\optmpw}\fi%
+}
+% 強制一行 2 選項，共 2 列（4 選項版）
+\newcommand{\optwof}[4]{%
   \par\smallskip\noindent
   \hspace*{\tabcolsep}%
-  \opcell{\dimexpr 0.25\linewidth - 2\tabcolsep\relax}{\opA}{#1}\hspace{2\tabcolsep}%
-  \opcell{\dimexpr 0.25\linewidth - 2\tabcolsep\relax}{\opB}{#2}\hspace{2\tabcolsep}%
-  \opcell{\dimexpr 0.25\linewidth - 2\tabcolsep\relax}{\opC}{#3}\hspace{2\tabcolsep}%
-  \opcell{\dimexpr 0.25\linewidth - 2\tabcolsep\relax}{\opD}{#4}%
+  \opcell{\dimexpr 0.5\linewidth - 2\tabcolsep\relax}{\opA}{#1}\hspace{2\tabcolsep}%
+  \opcell{\dimexpr 0.5\linewidth - 2\tabcolsep\relax}{\opB}{#2}\\[2pt]%
+  \hspace*{\tabcolsep}%
+  \opcell{\dimexpr 0.5\linewidth - 2\tabcolsep\relax}{\opC}{#3}\hspace{2\tabcolsep}%
+  \opcell{\dimexpr 0.5\linewidth - 2\tabcolsep\relax}{\opD}{#4}%
   \par\smallskip
 }
+% 自動判斷 1×4 → 2×2 → 4×1（保留 \opfour 名稱，舊檔免改）
+\newcommand{\opfour}[4]{%
+  \opmeasuremax{#1}{#2}{#3}{#4}%
+  \ifdim\opmaxw<\dimexpr 0.25\linewidth - 2\tabcolsep\relax
+    \par\smallskip\noindent
+    \hspace*{\tabcolsep}%
+    \opcell{\dimexpr 0.25\linewidth - 2\tabcolsep\relax}{\opA}{#1}\hspace{2\tabcolsep}%
+    \opcell{\dimexpr 0.25\linewidth - 2\tabcolsep\relax}{\opB}{#2}\hspace{2\tabcolsep}%
+    \opcell{\dimexpr 0.25\linewidth - 2\tabcolsep\relax}{\opC}{#3}\hspace{2\tabcolsep}%
+    \opcell{\dimexpr 0.25\linewidth - 2\tabcolsep\relax}{\opD}{#4}%
+    \par\smallskip
+  \else
+    \ifdim\opmaxw<\dimexpr 0.5\linewidth - 2\tabcolsep\relax
+      \optwof{#1}{#2}{#3}{#4}%
+    \else
+      \oponef{#1}{#2}{#3}{#4}%
+    \fi
+  \fi
+}
+
 % 精簡橫排（適用於行列式、矩陣或短算式；寬度超過時自動換行）
 \newcommand{\oprow}[5]{%
   \par\medskip
